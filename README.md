@@ -61,7 +61,7 @@ flowchart LR
 
 ```bash
 # 1. 安装 CLI 工具（开发机可使用 uv tool install --editable .）
-uv tool install git+ssh://git@github.com/yingsf/code-quality-mcp.git@v0.1.0
+uv tool install git+https://github.com/yingsf/code-quality-mcp.git
 
 # 2. 自动下载并校验当前硬件对应的内置 JRE、SLOOP 引擎与双分析插件
 code-quality-mcp runtime install
