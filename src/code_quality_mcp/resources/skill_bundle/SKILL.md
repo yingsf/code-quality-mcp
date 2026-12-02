@@ -15,6 +15,7 @@ description: 用于 Python 代码质量与密钥扫描、中文注释与 Docstri
 | 日常代码质量扫描、排查修复规则告警、Python 改码后收尾自检 | 直接按下方「第 3 节：日常扫描与根因修复规程」执行 | 否 |
 | 检查注释合规性、编写或重构 Python 中文注释与 Docstring | 先阅读 [python-docstring-spec.md](./references/python-docstring-spec.md)，再运行静态校验 | 是 |
 | 执行 Python 架构代码评审（`review` / `gate` / `scout` / `rereview` / `audit`） | 先调 `code_quality_prepare_arch_review`，再阅读 [python-arch-review.md](./references/python-arch-review.md) | 是 |
+| 提交/合并前综合严格复审（用户要求“用 `code-quality` 严格复审/过门禁”） | **双审必做**：同时阅读并执行 [python-arch-review.md](./references/python-arch-review.md) 架构审查与 [python-docstring-spec.md](./references/python-docstring-spec.md) 注释稳定语义审查 | 是（两册均读） |
 | 查看状态、体检、升级插件/本体、回滚、清理缓存、卸载服务 | 阅读 [ops-lifecycle.md](./references/ops-lifecycle.md) 并按安全步骤执行 CLI | 是 |
 
 ## 2. `help` 交互式功能菜单（零记忆点菜模式）
@@ -50,5 +51,5 @@ description: 用于 Python 代码质量与密钥扫描、中文注释与 Docstri
 
 ## 4. 注释规范检查与架构审查要点
 
-- **中文注释与 Docstring 闭环**：阅读 [python-docstring-spec.md](./references/python-docstring-spec.md) 后，结合 `code_quality_analyze_files(..., backend_mode="docstring")` 校验 `D001~D007` 硬格式，并人工核查清理任何开发过程历史描述，确保只保留当前稳定语义。
+- **中文注释与 Docstring 闭环（严禁以 `auto` 模式 `docstring=0` 代替语义审查）**：`D001~D007` 仅校验 AST 硬格式；凡涉及严格复审或注释核查，必须阅读 [python-docstring-spec.md](./references/python-docstring-spec.md)，运行 `backend_mode="docstring"` 并逐文件人工核查：清零设计稿阶段/档位代号与开发动作词、删除装饰性分隔墙、为必要静态抑制补齐客观原因注释，并补全有状态类并发/事务契约及 Web/CLI/MCP 对外入口参数与异常边界。
 - **架构评审只读铁律**：调用 `code_quality_prepare_arch_review(project_root=..., mode=...)` 获取确定性 Git 范围、AST 上游消费者图谱、风险位点与 Sonar 架构问题后，严格遵循 [python-arch-review.md](./references/python-arch-review.md) 保持**只读审查**（除非用户明确要求“修复并复审”）。
