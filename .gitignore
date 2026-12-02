@@ -1,21 +1,21 @@
-# Python 缓存与构建产物
+# Python 缓存与构建产物（仓库根目录锚定，避免误忽略 src/ 下同名源码包）
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 .Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
+/build/
+/develop-eggs/
+/dist/
+/downloads/
+/eggs/
+/.eggs/
+/lib/
+/lib64/
+/parts/
+/sdist/
+/var/
+/wheels/
 *.egg-info/
 .installed.cfg
 *.egg
@@ -31,15 +31,15 @@ env/
 .coverage
 htmlcov/
 
-# 严禁提交任何运行时二进制包、JAR 与本地缓存目录
+# 严禁提交任何运行时二进制包、JAR 与仓库根目录临时缓存（锚定根目录以保护 src/code_quality_mcp/runtime/）
 *.jar
 *.zip
 *.tar.gz
-runtime/
-jre/
-sloop/
-.staging/
-.backup/
+/runtime/
+/jre/
+/sloop/
+/.staging/
+/.backup/
 
 # 操作系统与编辑器杂项
 .DS_Store

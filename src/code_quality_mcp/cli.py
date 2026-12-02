@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import sys
 from collections.abc import Callable, Sequence
@@ -337,6 +338,15 @@ def _handle_analyze_command(args: argparse.Namespace) -> int:
     return asyncio.run(_run_cli_analyze(args))
 
 
+def _configure_cli_console_encoding() -> None:
+    """防止 Windows 非 UTF-8 控制台或重定向管道在输出中文提示时触发编码异常"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(OSError, ValueError):
+                reconfigure(errors="replace")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI 主入口函数"""
     parser = _build_parser()
@@ -357,6 +367,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_stdio_server()
             return 0
 
+        _configure_cli_console_encoding()
         handler = handlers.get(str(args.command))
         if handler is not None:
             return handler(args)

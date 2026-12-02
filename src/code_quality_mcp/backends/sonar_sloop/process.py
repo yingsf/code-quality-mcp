@@ -239,7 +239,7 @@ class SloopProcessManager:
             "-Djava.awt.headless=true",
             f"-Djava.io.tmpdir={paths.sloop_tmp_dir}",
             "-cp",
-            f"{assets.sloop_lib_dir}/*",
+            str(assets.sloop_lib_dir / "*"),
             SLOOP_MAIN_CLASS,
         ]
 

@@ -1,0 +1,62 @@
+{
+  "lockVersion": 1,
+  "mavenBaseUrl": "https://repo1.maven.org/maven2",
+  "sloop": {
+    "groupId": "org.sonarsource.sonarlint.core",
+    "artifactId": "sonarlint-backend-cli",
+    "version": "12.4.0.88193",
+    "platforms": {
+      "darwin-arm64": {
+        "classifier": "macosx_aarch64",
+        "ext": "tar.gz",
+        "sha1": "72101ad8a570b61a8802b4e3219faeb951381f0b"
+      },
+      "darwin-x64": {
+        "classifier": "macosx_x64",
+        "ext": "tar.gz",
+        "sha1": "226e96c354ea737032f4ab30efabd0184313b901"
+      },
+      "linux-x64": {
+        "classifier": "linux_x64",
+        "ext": "tar.gz",
+        "sha1": "c1cf79efefb19f86d5a0cbf6755274779196dae4"
+      },
+      "linux-arm64": {
+        "classifier": "linux_aarch64",
+        "ext": "tar.gz",
+        "sha1": "f0d737a8e4384c7638db83f37d3d0dd257a05264"
+      },
+      "windows-x64": {
+        "classifier": "windows_x64",
+        "ext": "zip",
+        "sha1": "9a09da446f32611d1a441547ac43ef8dec6e1727"
+      },
+      "windows-arm64": {
+        "classifier": "no-arch",
+        "ext": "zip",
+        "sha1": "32decc63703749e0131fcb4157b743489c58e765"
+      }
+    }
+  },
+  "fallbackJre": {
+    "windows-arm64": {
+      "version": "21.0.12.1+1-LTS",
+      "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1%2B1/OpenJDK21U-jre_aarch64_windows_hotspot_21.0.12.1_1.zip",
+      "sha256": "e82cc17e0bf89a25b0b0ed106d072f2ea420587d0a6870534b71b1dce3ae28c3"
+    }
+  },
+  "plugins": {
+    "python": {
+      "groupId": "org.sonarsource.python",
+      "artifactId": "sonar-python-plugin",
+      "version": "5.33.0.48743",
+      "sha1": "0211173a274114ceb3633e978282d26faa495764"
+    },
+    "text": {
+      "groupId": "org.sonarsource.text",
+      "artifactId": "sonar-text-plugin",
+      "version": "2.56.0.14025",
+      "sha1": "a02b9dbbdaaed69a0834958524a41997dc3a1897"
+    }
+  }
+}
