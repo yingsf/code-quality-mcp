@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import zipfile
 from pathlib import Path
@@ -69,6 +70,21 @@ def test_platform_detection_covers_all_supported_architectures() -> None:
     with pytest.raises(CodeQualityMcpError) as exc_32:
         detect_platform(sys_platform_override="linux", machine_override="armv7l")
     assert exc_32.value.code == ErrorCode.RUNTIME_UNSUPPORTED_PLATFORM
+
+
+def test_linux_memory_probe_without_procfs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """缺少内存信息文件时按系统能力读取物理页，未提供接口则返回未知"""
+    with patch(
+        "code_quality_mcp.runtime.platform_detect._parse_proc_meminfo_mb", return_value=None
+    ):
+        monkeypatch.delattr(os, "sysconf", raising=False)
+        unknown = detect_platform(sys_platform_override="linux", machine_override="x86_64")
+        assert unknown.total_ram_mb is None
+
+        sizes = {"SC_PHYS_PAGES": 524288, "SC_PAGE_SIZE": 4096}
+        monkeypatch.setattr(os, "sysconf", sizes.__getitem__, raising=False)
+        info = detect_platform(sys_platform_override="linux", machine_override="x86_64")
+        assert info.total_ram_mb == 2048
 
 
 def test_duplicate_plugin_key_and_zip_slip_blocked(tmp_path: Path) -> None:

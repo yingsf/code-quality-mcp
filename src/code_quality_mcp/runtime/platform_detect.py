@@ -11,6 +11,7 @@ import os
 import platform
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -100,12 +101,15 @@ def _detect_linux_ram_mb() -> int | None:
     parsed = _parse_proc_meminfo_mb(Path("/proc/meminfo"))
     if parsed is not None:
         return parsed
+    sysconf: Callable[[str], int] | None = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return None
     try:
-        pages = os.sysconf("SC_PHYS_PAGES")
-        page_size = os.sysconf("SC_PAGE_SIZE")
+        pages = sysconf("SC_PHYS_PAGES")
+        page_size = sysconf("SC_PAGE_SIZE")
         if pages > 0 and page_size > 0:
             return (pages * page_size) // (1024 * 1024)
-    except (AttributeError, ValueError, OSError):
+    except (ValueError, OSError):
         return None
     return None
 
