@@ -57,17 +57,17 @@ flowchart LR
 
 ## 快速开始
 
-在 macOS、Linux 或 Windows（PowerShell）中执行相同的三条命令即可完成部署：
+从 [GitHub Releases](https://github.com/yingsf/code-quality-mcp/releases) 下载所需版本的 wheel。以下示例在下载目录中运行，适用于 macOS、Linux 和 Windows PowerShell。首次安装先选择一个客户端。
 
 ```bash
 # 1. 安装 CLI 工具（开发机可使用 uv tool install --editable .）
-uv tool install git+https://github.com/yingsf/code-quality-mcp.git
+uv tool install ./code_quality_mcp-0.1.3-py3-none-any.whl
 
 # 2. 自动下载并校验当前硬件对应的内置 JRE、SLOOP 引擎与双分析插件
 code-quality-mcp runtime install
 
-# 3. 自动探测本机已安装的智能体客户端，增量写入 MCP 配置并部署统一 Skill
-code-quality-mcp mcp install --client all
+# 3. 仅注册 Codex，按需替换为 antigravity、claude、zcode 或 all
+code-quality-mcp mcp install --client codex
 ```
 
 安装完成后运行全链路体检验证端到端状态：
@@ -77,6 +77,12 @@ code-quality-mcp doctor
 ```
 
 ---
+
+## 升级与回退
+
+升级前执行 `code-quality-mcp mcp status`，记录各客户端的服务路径，并备份需要更新的客户端配置及技能目录。多个客户端可能共用同一可执行文件，原地升级会影响它们。要单独试用，可用 `uv venv` 创建独立环境，用 `uv pip install --python <环境中的 Python> <wheel 路径>` 安装，再用该环境中的 `code-quality-mcp` 执行 `mcp install --client codex`。试用结束时可恢复原配置及技能，重新连接 MCP。
+
+安装或卸载前会检查所选客户端的技能目录。存在本机独有文件、符号链接或特殊文件时，先核对冲突并移出要保留的内容。**与内置文件同名的普通文件仍可能被替换或删除**，请先备份个人编辑。仅注册服务可在安装时加 `--no-skill`。目录切换失败时安装器尝试恢复原技能，无法自动恢复时保留旧目录。运行中出现 I/O 错误时需逐端核对配置和技能状态。
 
 ## 客户端集成详情
 
@@ -253,7 +259,7 @@ uv sync --dev
 # 代码风格、格式与严格静态类型检查
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy src
+uv run mypy --strict src
 
 # 运行零外部依赖的单元测试套件
 uv run pytest tests/unit

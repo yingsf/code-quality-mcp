@@ -11,6 +11,7 @@ import os
 import platform
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -100,12 +101,15 @@ def _detect_linux_ram_mb() -> int | None:
     parsed = _parse_proc_meminfo_mb(Path("/proc/meminfo"))
     if parsed is not None:
         return parsed
+    sysconf: Callable[[str], int] | None = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return None
     try:
-        pages = os.sysconf("SC_PHYS_PAGES")
-        page_size = os.sysconf("SC_PAGE_SIZE")
+        pages = sysconf("SC_PHYS_PAGES")
+        page_size = sysconf("SC_PAGE_SIZE")
         if pages > 0 and page_size > 0:
             return (pages * page_size) // (1024 * 1024)
-    except (AttributeError, ValueError, OSError):
+    except (ValueError, OSError):
         return None
     return None
 
@@ -239,9 +243,7 @@ def detect_platform(
     os_name, arch = _resolve_os_and_arch(raw_sys, raw_machine, rosetta_arm64_override)
 
     is_musl = (
-        _detect_linux_musl()
-        if os_name == "linux" and sys_platform_override is None
-        else False
+        _detect_linux_musl() if os_name == "linux" and sys_platform_override is None else False
     )
     ram_mb = ram_mb_override if ram_mb_override is not None else _detect_total_ram_mb(raw_sys)
     return PlatformInfo(

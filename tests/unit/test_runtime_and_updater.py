@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -70,6 +72,21 @@ def test_platform_detection_covers_all_supported_architectures() -> None:
     assert exc_32.value.code == ErrorCode.RUNTIME_UNSUPPORTED_PLATFORM
 
 
+def test_linux_memory_probe_without_procfs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """缺少内存信息文件时按系统能力读取物理页，未提供接口则返回未知"""
+    with patch(
+        "code_quality_mcp.runtime.platform_detect._parse_proc_meminfo_mb", return_value=None
+    ):
+        monkeypatch.delattr(os, "sysconf", raising=False)
+        unknown = detect_platform(sys_platform_override="linux", machine_override="x86_64")
+        assert unknown.total_ram_mb is None
+
+        sizes = {"SC_PHYS_PAGES": 524288, "SC_PAGE_SIZE": 4096}
+        monkeypatch.setattr(os, "sysconf", sizes.__getitem__, raising=False)
+        info = detect_platform(sys_platform_override="linux", machine_override="x86_64")
+        assert info.total_ram_mb == 2048
+
+
 def test_duplicate_plugin_key_and_zip_slip_blocked(tmp_path: Path) -> None:
     plugins_dir = tmp_path / "plugins"
     create_fake_plugin_jar(
@@ -104,7 +121,8 @@ async def test_canary_smoke_failure_leaves_runtime_untouched_and_success_support
         rt_dir / "plugins" / "sonar-text-plugin-2.55.0.jar", plugin_key="text", version="2.55.0"
     )
 
-    fake_java = rt_dir / "sloop" / "jre" / "bin" / "java"
+    exe_name = "java.exe" if sys.platform == "win32" else "java"
+    fake_java = rt_dir / "sloop" / "jre" / "bin" / exe_name
     fake_java.parent.mkdir(parents=True, exist_ok=True)
     fake_java.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_java.chmod(0o755)

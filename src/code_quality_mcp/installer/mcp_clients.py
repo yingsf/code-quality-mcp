@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import tomllib
 import uuid
 from dataclasses import dataclass
@@ -134,9 +135,12 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
 
 def _atomic_write_text(target: Path, content: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / f".{target.name}.tmp-{uuid.uuid4().hex[:8]}"
+    # 配置可能包含其他服务的私密参数，创建时即限制临时文件权限。
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.tmp-")
+    tmp = Path(name)
     try:
-        tmp.write_text(content, encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
         tmp.replace(target)
     finally:
         tmp.unlink(missing_ok=True)
@@ -154,21 +158,54 @@ def _extract_skill_description(skill_md_text: str) -> str:
     return ""
 
 
-def deploy_unified_skill(skill_dir: Path) -> None:
-    """将统一 code-quality 技能包（含主路由与三分册）原子部署至客户端 skills 目录"""
-    skill_md_src = SKILL_BUNDLE_DIR / SKILL_MD_FILENAME
-    ops_md_src = SKILL_BUNDLE_DIR / "ops-lifecycle.md"
-    arch_md_src = STANDARDS_DIR / ARCH_REVIEW_FILENAME
-    doc_md_src = STANDARDS_DIR / DOCSTRING_SPEC_FILENAME
+def _bundle_files() -> dict[Path, Path]:
+    """以客户端相对路径为键，统一部署清单和本机文件保护范围"""
+    refs = Path("references")
+    return {
+        Path(SKILL_MD_FILENAME): SKILL_BUNDLE_DIR / SKILL_MD_FILENAME,
+        refs / "ops-lifecycle.md": SKILL_BUNDLE_DIR / "ops-lifecycle.md",
+        refs / ARCH_REVIEW_FILENAME: STANDARDS_DIR / ARCH_REVIEW_FILENAME,
+        refs / DOCSTRING_SPEC_FILENAME: STANDARDS_DIR / DOCSTRING_SPEC_FILENAME,
+    }
 
-    for required in (skill_md_src, ops_md_src, arch_md_src, doc_md_src):
+
+def _check_skill_target(skill_dir: Path) -> None:
+    """拒绝移除本机独有文件、特殊文件或链接，不跟随目录链接"""
+    if not skill_dir.is_symlink() and not skill_dir.exists():
+        return
+    managed = _bundle_files()
+    pending = [skill_dir]
+    while pending:
+        item = pending.pop()
+        if not item.is_symlink():
+            if item.is_dir():
+                pending.extend(item.iterdir())
+                continue
+            if item.is_file() and item.relative_to(skill_dir) in managed:
+                continue
+        raise CodeQualityMcpError(
+            ErrorCode.BAD_REQUEST, f"技能目录存在本机独有文件或链接，请先核对 {item}"
+        )
+
+
+def _check_client_skills(clients: list[str], home_dir: Path) -> None:
+    """在改动任何配置前检查整批目标"""
+    for client in clients:
+        _check_skill_target(_client_paths(client, home_dir)[1])
+
+
+def deploy_unified_skill(skill_dir: Path) -> None:
+    """在同级目录准备技能包，切换失败时尝试恢复旧版本并保留未恢复的备份"""
+    _check_skill_target(skill_dir)
+    bundle = _bundle_files()
+    for required in bundle.values():
         if not required.is_file():
             raise CodeQualityMcpError(
                 ErrorCode.INTERNAL_ERROR,
                 f"内置 Skill 资源文件缺失: {required}",
             )
 
-    skill_text = skill_md_src.read_text(encoding="utf-8")
+    skill_text = bundle[Path(SKILL_MD_FILENAME)].read_text(encoding="utf-8")
     desc = _extract_skill_description(skill_text)
     if not desc or len(desc) > _MAX_ZCODE_SKILL_DESC_LEN:
         raise CodeQualityMcpError(
@@ -184,19 +221,22 @@ def deploy_unified_skill(skill_dir: Path) -> None:
     old_dir = skill_dir.parent / f".{SKILL_DIR_NAME}-old-{uuid.uuid4().hex[:8]}"
 
     try:
-        refs_dir = staging / "references"
-        refs_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(skill_md_src, staging / SKILL_MD_FILENAME)
-        shutil.copy2(ops_md_src, refs_dir / "ops-lifecycle.md")
-        shutil.copy2(arch_md_src, refs_dir / ARCH_REVIEW_FILENAME)
-        shutil.copy2(doc_md_src, refs_dir / DOCSTRING_SPEC_FILENAME)
-
+        for relative, source in bundle.items():
+            destination = staging / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
         if skill_dir.exists():
             skill_dir.rename(old_dir)
-        staging.rename(skill_dir)
+        try:
+            staging.rename(skill_dir)
+        except OSError:
+            if old_dir.exists() and not skill_dir.exists():
+                old_dir.rename(skill_dir)
+            raise
+        if old_dir.exists():
+            shutil.rmtree(old_dir)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-        shutil.rmtree(old_dir, ignore_errors=True)
 
 
 def _remove_toml_section(toml_text: str, section_header: str) -> str:
@@ -402,6 +442,8 @@ def install_mcp_clients(
     """向指定或本机已探测的全部客户端增量注册 MCP 服务并部署统一 Skill"""
     effective_home = (home_dir or Path.home()).expanduser().resolve()
     clients = resolve_target_clients(target, home_dir=effective_home, for_uninstall=False)
+    if include_skill:
+        _check_client_skills(clients, effective_home)
     cmd_path = command_override or resolve_self_executable()
 
     installed: list[dict[str, Any]] = []
@@ -433,6 +475,7 @@ def uninstall_mcp_clients(
     """从目标客户端精确摘除 code-quality MCP 条目并删除统一 Skill 目录"""
     effective_home = (home_dir or Path.home()).expanduser().resolve()
     clients = resolve_target_clients(target, home_dir=effective_home, for_uninstall=True)
+    _check_client_skills(clients, effective_home)
     removed_summary: list[dict[str, Any]] = []
 
     for client in clients:
@@ -446,7 +489,7 @@ def uninstall_mcp_clients(
 
         skill_removed = False
         if skill_dir.exists():
-            shutil.rmtree(skill_dir, ignore_errors=True)
+            shutil.rmtree(skill_dir)
             skill_removed = True
 
         if mcp_removed or skill_removed:
@@ -516,6 +559,7 @@ def purge_all_installation(
     home_dir: Path | None = None,
 ) -> dict[str, Any]:
     """执行整机无痕清理：终止关联 JVM -> 摘除四端配置与 Skill -> 删除全部标准目录"""
+    _check_client_skills(list(SUPPORTED_CLIENTS), (home_dir or Path.home()).expanduser().resolve())
     terminated_jvms = _terminate_local_sloop_processes(paths.sloop_tmp_dir)
     client_result = uninstall_mcp_clients("all", home_dir=home_dir)
 

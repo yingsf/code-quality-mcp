@@ -31,15 +31,13 @@
 
 ## 3. 升级 code-quality-mcp 工具本体
 
-当用户明确要求升级 `code-quality-mcp` 程序版本时，依次在终端执行：
+仅在明确授权的范围内升级。先运行 `code-quality-mcp mcp status`，记录客户端的服务路径和安装来源。备份所选客户端的配置及技能，核对同名文件的本地编辑。
 
-```bash
-uv tool upgrade code-quality-mcp
-code-quality-mcp runtime install
-code-quality-mcp mcp install --client all
-```
+- 单端试用时，从 GitHub Release 取指定版本的 wheel，安装到独立虚拟环境。用该环境的可执行文件执行 `mcp install --client <客户端>`，保留其他客户端共用的环境。
+- 允许整体升级时，按原安装来源更新程序。只在明确覆盖全部客户端时使用 `--client all`。运行时已可用时无需重装插件。
+- 技能目录含本机独有文件、链接或特殊文件时，先报告冲突并保留现场。受管的同名文件会被替换。切换失败时核查配置与旧目录，必要时恢复备份。
 
-执行完成后运行 `code-quality-mcp --version` 与 `code-quality-mcp mcp status` 报告最新状态。
+重新连接服务，分别核对目标程序的 `--version`、`mcp status` 和新会话中的 `code_quality_status`。
 
 ## 4. 清理缓存与释放磁盘空间
 
