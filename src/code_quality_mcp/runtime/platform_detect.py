@@ -239,9 +239,7 @@ def detect_platform(
     os_name, arch = _resolve_os_and_arch(raw_sys, raw_machine, rosetta_arm64_override)
 
     is_musl = (
-        _detect_linux_musl()
-        if os_name == "linux" and sys_platform_override is None
-        else False
+        _detect_linux_musl() if os_name == "linux" and sys_platform_override is None else False
     )
     ram_mb = ram_mb_override if ram_mb_override is not None else _detect_total_ram_mb(raw_sys)
     return PlatformInfo(

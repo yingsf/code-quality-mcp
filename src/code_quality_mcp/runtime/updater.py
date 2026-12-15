@@ -159,9 +159,7 @@ def _stage_candidate_plugins(
             jar_url = build_maven_artifact_url(base_url, grp, art, ver, ext="jar")
             sha1 = fetch_maven_sha1(jar_url)
             dst_jar = plugins_dst / f"{art}-{ver}.jar"
-            download_with_checksum(
-                jar_url, dst_jar, expected_sha1=sha1, progress_cb=progress_cb
-            )
+            download_with_checksum(jar_url, dst_jar, expected_sha1=sha1, progress_cb=progress_cb)
         elif p_key in current_by_key:
             src_jar = current_by_key[p_key].jar_path
             shutil.copy2(src_jar, plugins_dst / src_jar.name)

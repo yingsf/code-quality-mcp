@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -104,7 +105,8 @@ async def test_canary_smoke_failure_leaves_runtime_untouched_and_success_support
         rt_dir / "plugins" / "sonar-text-plugin-2.55.0.jar", plugin_key="text", version="2.55.0"
     )
 
-    fake_java = rt_dir / "sloop" / "jre" / "bin" / "java"
+    exe_name = "java.exe" if sys.platform == "win32" else "java"
+    fake_java = rt_dir / "sloop" / "jre" / "bin" / exe_name
     fake_java.parent.mkdir(parents=True, exist_ok=True)
     fake_java.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_java.chmod(0o755)
