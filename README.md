@@ -74,24 +74,25 @@ flowchart LR
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/yingsf/code-quality-mcp/releases) 下载所需版本的 wheel（或在源码目录使用 `uv tool install --editable .`）。首次安装建议先选择一个客户端验证：
+支持直接从 GitHub 标签安装，或从 [GitHub Releases](https://github.com/yingsf/code-quality-mcp/releases) 下载 `.whl` 离线安装（也可在源码目录执行 `uv tool install --editable .`）。新用户首次安装与老用户升级步骤一致：
 
 ```bash
-# 1. 安装 CLI 工具
-uv tool install ./code_quality_mcp-0.2.0-py3-none-any.whl
+# 1. 安装或升级 CLI 工具（将 v0.2.1 替换为目标 Release 标签；也可替换为本地 ./code_quality_mcp-0.2.1-py3-none-any.whl）
+uv tool install --force --reinstall git+https://github.com/yingsf/code-quality-mcp.git@v0.2.1
 
-# 2. 自动下载并校验当前硬件对应的内置 JRE 21、SLOOP 引擎与三分析插件（Python/Java/Text）
+# 2. 自动下载并校验内置 JRE 21、SLOOP 引擎与三分析插件（Python/Java/Text；老用户从 v0.1.x 升级必跑）
 code-quality-mcp runtime install
 
-# 3. 仅注册 Codex，按需替换为 antigravity、claude、zcode 或 all
-code-quality-mcp mcp install --client codex
-```
+# 3. 注册 MCP 并部署/刷新统一 Skill（按需将 all 替换为 antigravity、codex、claude 或 zcode）
+code-quality-mcp mcp install --client all
 
-安装完成后运行全链路体检（含 Python + Java 双语 SLOOP 与 Docstring/Javadoc 冒烟探针）：
-
-```bash
+# 4. 全链路体检（含 Python + Java 双语 SLOOP 与 Docstring/Javadoc 冒烟探针，看到 PASS 即就绪）
 code-quality-mcp doctor
 ```
+
+> **交给智能体一键安装或升级**：直接向你的智能体发送：
+> *「请阅读 `https://github.com/yingsf/code-quality-mcp` 的 README，帮我在本机安装（或升级到最新 Release `v0.2.1`）`code-quality-mcp`，依次完成 `runtime install`、`mcp install` 与 `doctor` 验证。」*
+> 安装或升级完成后，**重启一次智能体客户端**（或重载 MCP）即可生效。
 
 如果需要在本地已编译的 Maven 项目上启用完整语义分析（`full_semantic`）：
 
@@ -99,13 +100,25 @@ code-quality-mcp doctor
 code-quality-mcp trust add /path/to/your-maven-project
 ```
 
+### 在 `AGENTS.md` 中配置写后自动门禁
+
+将以下规则片段粘贴到目标项目的 `AGENTS.md`（或全局规则）中，即可让智能体每次写完或修改代码后自动调用 `code-quality-mcp` 执行检查：
+
+```markdown
+## 代码质量与架构门禁（强制）
+- 每次完成 Python / Java 代码编写或修改后、汇报完成前，**必须**自动调用 `code-quality` MCP 的 `code_quality_analyze_git_changes`（或 `code_quality_analyze_files`）执行 Sonar 静态质量 + 中文 Docstring/Javadoc 规范检查，优先修复检出问题直至归零。
+- 涉及模块拆分、接口变更或跨层改动时，提交前调用 `code_quality_prepare_arch_review` 做架构预检与规范复审。
+- 严禁通过无授权的 `# NOSONAR` / `@SuppressWarnings` 掩盖真实缺陷。
+```
+
 ---
 
 ## 升级与回退
 
-升级前执行 `code-quality-mcp mcp status`，记录各客户端的服务路径，并备份需要更新的客户端配置及技能目录。多个客户端可能共用同一可执行文件，原地升级会影响它们。要单独试用，可用 `uv venv` 创建独立环境，用 `uv pip install --python <环境中的 Python> <wheel 路径>` 安装，再用该环境中的 `code-quality-mcp` 执行 `mcp install --client codex`。试用结束时可恢复原配置及技能，重新连接 MCP。
+- **常规原地升级**：依次执行上文 `uv tool install --force --reinstall ...`、`code-quality-mcp runtime install`、`code-quality-mcp mcp install --client all` 与 `code-quality-mcp doctor`，随后重启客户端。
+- **隔离试用与回退**：升级前可执行 `code-quality-mcp mcp status` 记录各客户端的服务路径，并备份需要更新的客户端配置及技能目录。多个客户端可能共用同一可执行文件，原地升级会影响它们。要单独试用，可用 `uv venv` 创建独立环境，用 `uv pip install --python <环境中的 Python> <wheel 路径>` 安装，再用该环境中的 `code-quality-mcp` 执行 `mcp install --client codex`。试用结束时可恢复原配置及技能，重新连接 MCP。
 
-> **从 v0.1.x 升级到 v0.2.0**：由于 v0.2.0 默认新增 `sonar-java-plugin`，升级程序后请执行一次 `code-quality-mcp runtime install` 补装 Java 插件（原有 Python/Text 插件保留复用）。若未补装即扫描 `.java` 文件，服务会如实返回 `capability_missing` 并提示补装命令。
+> **从 v0.1.x 升级到 v0.2.x**：由于 v0.2.0 起默认新增 `sonar-java-plugin`，升级程序后请务必执行一次 `code-quality-mcp runtime install` 补装 Java 插件（原有 Python/Text 插件保留复用）。若未补装即扫描 `.java` 文件，服务会如实返回 `capability_missing` 并提示补装命令。
 
 安装或卸载前会检查所选客户端的技能目录。存在本机独有文件、符号链接或特殊文件时，先核对冲突并移出要保留的内容。**与内置文件同名的普通文件仍可能被替换或删除**，请先备份个人编辑。仅注册服务可在安装时加 `--no-skill`。
 
