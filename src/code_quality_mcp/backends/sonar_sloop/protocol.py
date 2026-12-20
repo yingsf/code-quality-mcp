@@ -17,6 +17,7 @@ from code_quality_mcp.core.path_utils import is_test_file, resolve_clean_path, t
 _SUFFIX_TO_SLOOP_LANGUAGE: dict[str, str] = {
     ".py": "PYTHON",
     ".pyi": "PYTHON",
+    ".java": "JAVA",
     ".yml": "YAML",
     ".yaml": "YAML",
     ".json": "JSON",
@@ -37,7 +38,7 @@ def build_standalone_rule_config(
     """将用户配置的 Sonar 规则覆盖项转换为 SLOOP standaloneRuleConfigByKey 结构"""
     payload: dict[str, dict[str, Any]] = {}
     for rule_key, override in rules.items():
-        if rule_key.startswith("docstring:"):
+        if rule_key.startswith(("docstring:", "javadoc:")):
             continue
         payload[rule_key] = {
             "isActive": override.is_active,
@@ -100,6 +101,7 @@ def build_client_file_dto(
     project_root: Path,
     scope_id: str,
     test_patterns: tuple[str, ...] = DEFAULT_TEST_PATTERNS,
+    is_test_override: bool | None = None,
 ) -> dict[str, Any]:
     """构造单个项目文件的 ClientFileDto 结构（严格使用规范化软链后的 URI）"""
     resolved_file = resolve_clean_path(file_path)
@@ -109,11 +111,16 @@ def build_client_file_dto(
     if detected_lang is None and resolved_file.name == "Dockerfile":
         detected_lang = "DOCKER"
 
+    is_test = (
+        is_test_override
+        if is_test_override is not None
+        else is_test_file(resolved_file, resolved_root, test_patterns)
+    )
     return {
         "uri": to_file_uri(resolved_file),
         "ideRelativePath": rel_posix,
         "configScopeId": scope_id,
-        "isTest": is_test_file(resolved_file, resolved_root, test_patterns),
+        "isTest": is_test,
         "charset": "UTF-8",
         "fsPath": str(resolved_file),
         "content": None,

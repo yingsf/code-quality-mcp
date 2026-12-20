@@ -25,6 +25,7 @@ _JAVA_VERSION_RE = re.compile(r'version\s+"(\d+)(?:\.(\d+))?')
 
 PLUGIN_KEY_TO_LANGUAGES: dict[str, tuple[str, ...]] = {
     "python": ("PYTHON",),
+    "java": ("JAVA",),
     "text": ("SECRETS",),
     "javascript": ("JS", "TS", "YAML", "JSON"),
     "iac": ("DOCKER", "TERRAFORM", "CLOUDFORMATION", "KUBERNETES"),
@@ -35,10 +36,12 @@ PLUGIN_KEY_TO_LANGUAGES: dict[str, tuple[str, ...]] = {
 
 PLUGIN_KEY_TO_EXTENSIONS: dict[str, frozenset[str]] = {
     "python": frozenset({".py", ".pyi"}),
+    "java": frozenset({".java"}),
     "text": frozenset(
         {
             ".py",
             ".pyi",
+            ".java",
             ".yml",
             ".yaml",
             ".json",
@@ -118,10 +121,10 @@ class ResolvedRuntimeAssets:
     @property
     def supported_extensions(self) -> set[str]:
         """根据已加载插件动态合并的支持文件扩展名集合"""
-        exts: set[str] = {".py", ".pyi"}
+        exts: set[str] = set()
         for plugin in self.plugins:
             exts.update(PLUGIN_KEY_TO_EXTENSIONS.get(plugin.plugin_key, frozenset()))
-        return exts
+        return exts or {".py", ".pyi"}
 
     @property
     def supported_filenames(self) -> set[str]:
@@ -252,17 +255,26 @@ def scan_and_validate_plugins(plugins_dir: Path) -> tuple[PluginJarMetadata, ...
             )
         by_key[meta.plugin_key] = meta
 
-    if "python" not in by_key:
+    if "python" not in by_key and "java" not in by_key:
         raise CodeQualityMcpError(
             ErrorCode.RUNTIME_PLUGIN_NOT_FOUND,
-            "缺少必需的 sonar-python-plugin（Plugin-Key: python）",
+            "缺少必需的主语言分析插件（至少需安装 sonar-python-plugin 或 sonar-java-plugin）",
         )
 
     return tuple(by_key[k] for k in sorted(by_key))
 
 
-def probe_java_version(java_bin: Path) -> tuple[int, str]:
-    """执行 java -version 解析主版本号并校验最低版本要求"""
+def probe_java_version(java_bin: Path, *, min_major: int = MIN_JAVA_MAJOR) -> tuple[int, str]:
+    """执行 java -version 解析主版本号并按指定下限校验版本要求
+
+    Args:
+        java_bin: 待探测的 java / java.exe 可执行文件路径。
+        min_major: 允许的最低主版本号；运行 SLOOP JVM 默认要求 17+，
+            探测目标项目 sonar.java.jdkHome 时可传入 8。
+
+    Returns:
+        二元组 (主版本号, 原始首行版本文本)。
+    """
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
     try:
         res = subprocess.run(
@@ -300,10 +312,10 @@ def probe_java_version(java_bin: Path) -> tuple[int, str]:
         major = int(match.group(2))
 
     first_line = combined.splitlines()[0] if combined else str(major)
-    if major < MIN_JAVA_MAJOR:
+    if major < min_major:
         raise CodeQualityMcpError(
             ErrorCode.RUNTIME_JAVA_UNSUPPORTED_VERSION,
-            f"Java 版本过低（当前 {major}，要求 Java {MIN_JAVA_MAJOR}+）: {java_bin}",
+            f"Java 版本过低（当前 {major}，要求 Java {min_major}+）: {java_bin}",
         )
     return major, first_line
 

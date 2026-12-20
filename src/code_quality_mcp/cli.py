@@ -1,4 +1,4 @@
-"""命令行入口模块（serve / runtime / mcp / standards / doctor / rules / analyze / uninstall）"""
+"""命令行入口模块（serve/runtime/mcp/trust/standards/doctor/rules/analyze/uninstall）"""
 
 from __future__ import annotations
 
@@ -13,7 +13,14 @@ from typing import Any
 
 from code_quality_mcp import __version__
 from code_quality_mcp.backends.sonar_sloop.backend import run_sloop_smoke_probe
-from code_quality_mcp.config import load_app_config, resolve_app_paths
+from code_quality_mcp.config import (
+    load_app_config,
+    load_java_trust_policy,
+    mutate_trusted_projects,
+    resolve_app_paths,
+)
+from code_quality_mcp.core.capabilities import build_capability_snapshot, language_list_for_status
+from code_quality_mcp.core.java_project import resolve_project_trust_details
 from code_quality_mcp.doctor import format_doctor_text, run_doctor
 from code_quality_mcp.errors import CodeQualityMcpError
 from code_quality_mcp.installer.mcp_clients import (
@@ -44,16 +51,7 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="code-quality-mcp",
-        description="跨平台离线 Sonar + Python 规范静态检查与架构审查 MCP 服务",
-    )
-    parser.add_argument("--version", action="version", version=f"code-quality-mcp {__version__}")
-    sub = parser.add_subparsers(dest="command")
-
-    sub.add_parser("serve", help="以 stdio 模式启动 MCP Server（默认子命令）")
-
+def _add_runtime_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     rt_parser = sub.add_parser("runtime", help="管理内置 JRE、SLOOP 引擎与 Sonar 分析插件")
     rt_sub = rt_parser.add_subparsers(dest="runtime_cmd", required=True)
     rt_sub.add_parser("status", help="查看当前运行时与已加载插件版本信息")
@@ -74,6 +72,47 @@ def _build_parser() -> argparse.ArgumentParser:
     rt_sub.add_parser("rollback", help="一键回退至 runtime/.backup 中的上一版本")
     rt_sub.add_parser("clean", help="清理磁盘临时缓存与历史备份包释放空间")
     rt_sub.add_parser("check", help="校验本地运行时 JAR 哈希、Plugin-Key 唯一性与 Java 版本")
+
+
+def _add_trust_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    trust_parser = sub.add_parser(
+        "trust", help="管理允许执行离线 Maven 依赖导出的受信任 Java 项目列表"
+    )
+    trust_sub = trust_parser.add_subparsers(dest="trust_cmd", required=True)
+    trust_sub.add_parser("list", help="列出当前受信任的 Java 项目与授权选项")
+
+    t_add = trust_sub.add_parser(
+        "add", help="将指定项目目录加入受信任列表或更新其独立授权（对长驻 MCP 会话即时生效）"
+    )
+    t_add.add_argument("path", help="目标 Java 项目或聚合根目录路径")
+    t_add.add_argument(
+        "--allow-wrapper",
+        action="store_true",
+        help="仅为当前项目显式授权执行项目内 mvnw/mvnw.cmd 包装脚本（不扩散至其他项目）",
+    )
+    t_add.add_argument(
+        "--allow-online",
+        action="store_true",
+        help="仅为当前项目显式授权离线失败后回退在线模式（不扩散至其他项目）",
+    )
+
+    t_rm = trust_sub.add_parser(
+        "remove", help="从受信任列表立即移除指定项目（对长驻 MCP 会话即时生效）"
+    )
+    t_rm.add_argument("path", help="需撤销授权的项目目录路径")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="code-quality-mcp",
+        description="跨平台离线 Sonar（Python/Java/Secrets）与双语架构评审 MCP 服务",
+    )
+    parser.add_argument("--version", action="version", version=f"code-quality-mcp {__version__}")
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("serve", help="以 stdio 模式启动 MCP Server（默认子命令）")
+    _add_runtime_subcommands(sub)
+    _add_trust_subcommands(sub)
 
     mcp_parser = sub.add_parser(
         "mcp", help="在 Antigravity / Codex / Claude Code / ZCode 中注册或解绑"
@@ -108,7 +147,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rules_parser = sub.add_parser("rules", help="查询静态检查规则文档")
     rules_sub = rules_parser.add_subparsers(dest="rules_cmd", required=True)
     rules_show = rules_sub.add_parser(
-        "show", help="显示指定规则（如 python:S3776 或 docstring:D001）说明"
+        "show", help="显示指定规则（如 python:S3776、java:S6809、docstring:D001、javadoc:J001）说明"
     )
     rules_show.add_argument("rule_key", help="规则编号")
     rules_show.add_argument("--json", action="store_true", help="以 JSON 输出")
@@ -117,7 +156,9 @@ def _build_parser() -> argparse.ArgumentParser:
     an_parser.add_argument("paths", nargs="*", help="待分析文件或项目目录路径")
     an_parser.add_argument("--git-changes", action="store_true", help="分析项目 Git 工作树变更")
     an_parser.add_argument("--project-root", type=str, help="显式指定项目根目录")
-    an_parser.add_argument("--backend", default="auto", help="后端模式: auto | sonar | docstring")
+    an_parser.add_argument(
+        "--backend", default="auto", help="后端模式: auto | sonar | docstring | javadoc"
+    )
     an_parser.add_argument("--format", choices=("text", "json"), default="text", help="输出格式")
 
     un_parser = sub.add_parser("uninstall", help="卸载全部客户端集成并可选清盘所有运行时与缓存")
@@ -130,6 +171,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _print_runtime_status(rt_dir: Path, java_bin: Path | None) -> int:
+    cfg = load_app_config()
     plat = detect_platform()
     try:
         assets = resolve_runtime_assets(rt_dir, explicit_java=java_bin)
@@ -137,6 +179,7 @@ def _print_runtime_status(rt_dir: Path, java_bin: Path | None) -> int:
         _print_json({"status": "not_ready", **exc.to_dict()})
         return 1
 
+    snapshot = build_capability_snapshot(cfg, assets)
     _print_json(
         {
             "status": "installed",
@@ -145,7 +188,7 @@ def _print_runtime_status(rt_dir: Path, java_bin: Path | None) -> int:
             "javaBin": str(assets.java_bin),
             "javaMajor": assets.java_major,
             "sloopVersion": assets.sloop_version,
-            "enabledLanguages": list(assets.enabled_languages),
+            **language_list_for_status(snapshot),
             "plugins": [p.to_dict() for p in assets.plugins],
         }
     )
@@ -211,6 +254,107 @@ def _handle_runtime_command(args: argparse.Namespace) -> int:
                 "javaMajor": assets.java_major,
                 "sloopVersion": assets.sloop_version,
                 "pluginCount": len(assets.plugins),
+            }
+        )
+        return 0
+
+    return 1
+
+
+def _build_trust_remove_note(
+    *,
+    ancestor: Path | None,
+    eff_wrapper: bool,
+    eff_online: bool,
+    global_wrapper: bool,
+    global_online: bool,
+) -> str | None:
+    if ancestor is None:
+        return None
+    extra_flags: list[str] = []
+    if eff_wrapper:
+        extra_flags.append(
+            "allowWrapper=true（全局开关）" if global_wrapper else "allowWrapper=true"
+        )
+    if eff_online:
+        extra_flags.append(
+            "allowOnlineClasspathExport=true（全局开关）"
+            if global_online
+            else "allowOnlineClasspathExport=true"
+        )
+    if extra_flags:
+        return (
+            f"该路径仍被已信任父目录 {ancestor} 覆盖，且当前全局配置仍生效："
+            f"{', '.join(extra_flags)}；如需彻底撤销请同时移除父目录并关闭对应全局开关"
+        )
+    return (
+        f"该路径仍被已信任父目录 {ancestor} 覆盖（仅保留离线系统 mvn 基础信任，"
+        "不包含 Wrapper/联网权限）；如需彻底取消信任请同时移除父目录"
+    )
+
+
+def _handle_trust_command(args: argparse.Namespace) -> int:
+    paths = resolve_app_paths()
+    cmd = args.trust_cmd
+    if cmd == "list":
+        policy = load_java_trust_policy(paths.config_file)
+        _print_json(
+            {
+                "configFile": str(paths.config_file),
+                "trustedProjects": [str(p) for p in policy.trusted_projects],
+                "projectPermissions": [p.to_dict() for p in policy.project_permissions],
+                "allowWrapper": policy.allow_wrapper,
+                "allowOnlineClasspathExport": policy.allow_online_classpath_export,
+            }
+        )
+        return 0
+
+    if cmd == "add":
+        updated = mutate_trusted_projects(
+            paths.config_file,
+            add_path=Path(args.path),
+            allow_wrapper=bool(args.allow_wrapper),
+            allow_online_classpath_export=bool(args.allow_online),
+        )
+        _print_json(
+            {
+                "status": "ok",
+                "action": "added",
+                "trustedProjects": [str(p) for p in updated.trusted_projects],
+                "projectPermissions": [p.to_dict() for p in updated.project_permissions],
+                "allowWrapper": updated.allow_wrapper,
+                "allowOnlineClasspathExport": updated.allow_online_classpath_export,
+            }
+        )
+        return 0
+
+    if cmd == "remove":
+        target = Path(args.path)
+        updated = mutate_trusted_projects(paths.config_file, remove_path=target)
+        still_trusted, eff_w, eff_o, ancestor = resolve_project_trust_details(target, updated)
+        eff_note = _build_trust_remove_note(
+            ancestor=ancestor,
+            eff_wrapper=eff_w,
+            eff_online=eff_o,
+            global_wrapper=updated.allow_wrapper,
+            global_online=updated.allow_online_classpath_export,
+        )
+        _print_json(
+            {
+                "status": "ok",
+                "action": "removed",
+                "trustedProjects": [str(p) for p in updated.trusted_projects],
+                "projectPermissions": [p.to_dict() for p in updated.project_permissions],
+                "allowWrapper": updated.allow_wrapper,
+                "allowOnlineClasspathExport": updated.allow_online_classpath_export,
+                "effectiveTrustAfterRemove": {
+                    "path": str(target.expanduser().resolve()),
+                    "trusted": still_trusted,
+                    "allowWrapper": eff_w,
+                    "allowOnlineClasspathExport": eff_o,
+                    "coveredByAncestor": str(ancestor) if ancestor is not None else None,
+                    "note": eff_note,
+                },
             }
         )
         return 0
@@ -294,18 +438,33 @@ def _handle_uninstall_command(args: argparse.Namespace) -> int:
 
 
 def _render_cli_analyze_output(payload: dict[str, Any], fmt: str) -> int:
+    status = str(payload.get("status", "ok"))
+    is_failure = status in {"error", "capability_missing"}
+
     if fmt == "json":
         _print_json(payload)
-        return 0 if payload.get("status") != "error" else 1
+        return 1 if is_failure else 0
 
-    if payload.get("status") == "error":
+    if status == "error":
         print(f"[{payload.get('errorCode')}] {payload.get('message')}", file=sys.stderr)
+        return 1
+
+    if status == "capability_missing":
+        print("[CAPABILITY_MISSING] 请求的分析能力当前不可用：", file=sys.stderr)
+        for backend in payload.get("backends", []):
+            meta = backend.get("metadata") or {}
+            for item in meta.get("missingCapabilities", []):
+                print(
+                    f"  - {item.get('language')} ({item.get('reason')}, "
+                    f"skipped={item.get('skippedFileCount')}): {item.get('hint')}",
+                    file=sys.stderr,
+                )
         return 1
 
     summary = payload["summary"]
     print(
         f"Analyzed {summary['totalFilesAnalyzed']} file(s) -> "
-        f"{summary['totalFindings']} finding(s) [status={payload['status']}]"
+        f"{summary['totalFindings']} finding(s) [status={status}]"
     )
     for item in payload["findings"]:
         rng = item.get("range")
@@ -354,6 +513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     handlers: dict[str, Callable[[argparse.Namespace], int]] = {
         "runtime": _handle_runtime_command,
+        "trust": _handle_trust_command,
         "mcp": _handle_mcp_command,
         "standards": _handle_standards_command,
         "doctor": _handle_doctor_command,

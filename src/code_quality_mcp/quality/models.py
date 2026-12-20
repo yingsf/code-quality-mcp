@@ -133,7 +133,7 @@ class UnifiedFinding:
 
 @dataclass(frozen=True, slots=True)
 class BackendExecutionReport:
-    """单后端在一次分析任务中的运行度量与批次错误汇总"""
+    """单后端在一次分析任务中的运行度量、能力缺口与批次错误汇总"""
 
     backend: str
     status: str
@@ -142,6 +142,9 @@ class BackendExecutionReport:
     findings: tuple[SourceFinding, ...] = ()
     failed_files: tuple[str, ...] = ()
     batch_errors: tuple[str, ...] = ()
+    skipped_file_count: int = 0
+    analyzed_files: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_status_dict(self) -> dict[str, Any]:
         """转换为对外报告的后端状态摘要字典"""
@@ -152,10 +155,14 @@ class BackendExecutionReport:
             "analyzedFileCount": self.analyzed_file_count,
             "findingCount": len(self.findings),
         }
+        if self.skipped_file_count > 0:
+            payload["skippedFileCount"] = self.skipped_file_count
         if self.failed_files:
             payload["failedFiles"] = list(self.failed_files)
         if self.batch_errors:
             payload["batchErrors"] = list(self.batch_errors)
+        if self.metadata:
+            payload["metadata"] = dict(self.metadata)
         return payload
 
 
@@ -172,11 +179,17 @@ class AnalysisSummary:
     by_category: dict[str, int]
     top_rules: tuple[dict[str, Any], ...]
     top_files: tuple[dict[str, Any], ...]
+    selected_file_count: int = 0
+    failed_file_count: int = 0
+    skipped_file_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """转换为 JSON 摘要字典"""
         return {
             "totalFilesAnalyzed": self.total_files_analyzed,
+            "selectedFileCount": self.selected_file_count,
+            "failedFileCount": self.failed_file_count,
+            "skippedFileCount": self.skipped_file_count,
             "totalFindings": self.total_findings,
             "returnedFindings": self.returned_findings,
             "truncated": self.truncated,

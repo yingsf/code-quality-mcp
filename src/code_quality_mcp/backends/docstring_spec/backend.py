@@ -80,6 +80,8 @@ class DocstringSpecBackend(AnalysisBackend):
         project_root: Path,
         *,
         include_raw: bool = False,
+        scope_truncated: bool = False,
+        omitted_file_count: int = 0,
     ) -> BackendExecutionReport:
         """在工作线程中并发安全地扫描给定 Python 文件集合
 
@@ -87,19 +89,25 @@ class DocstringSpecBackend(AnalysisBackend):
             file_paths: 待扫描文件路径序列。
             project_root: 所属项目根目录。
             include_raw: 是否附带原始字典（本后端本身输出即为精简结构）。
+            scope_truncated: 上游候选范围是否截断（本后端仅作接口契约兼容）。
+            omitted_file_count: 上游因截断遗漏的文件数。
 
         Returns:
             包含检出列表与耗时的执行报告。
         """
+        _ = (project_root, include_raw, scope_truncated, omitted_file_count)
         started = time.perf_counter()
         findings, failed = await asyncio.to_thread(self._analyze_sync, file_paths)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
+        failed_set = set(failed)
+        succeeded = [p for p in file_paths if str(p) not in failed_set]
         status = "partial_success" if failed else "ok"
         return BackendExecutionReport(
             backend=self.name,
             status=status,
             duration_ms=elapsed_ms,
-            analyzed_file_count=len(file_paths),
+            analyzed_file_count=len(succeeded),
+            analyzed_files=tuple(p.as_posix() for p in succeeded),
             findings=tuple(findings),
             failed_files=tuple(failed),
         )

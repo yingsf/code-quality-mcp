@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import tomllib
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,9 @@ ENV_JAVA_BIN = "CODE_QUALITY_JAVA_BIN"
 ENV_JVM_OPTS = "CODE_QUALITY_JVM_OPTS"
 ENV_WORKSPACE_ROOTS = "CODE_QUALITY_WORKSPACE_ROOTS"
 ENV_SLOOP_TIMEOUT_MS = "CODE_QUALITY_SLOOP_TIMEOUT_MS"
+ENV_MAVEN_SETTINGS = "CODE_QUALITY_MAVEN_SETTINGS"
+
+PROJECT_CONFIG_FILENAME = ".code-quality.toml"
 
 DEFAULT_TEST_PATTERNS: tuple[str, ...] = (
     "tests/**",
@@ -33,6 +37,13 @@ DEFAULT_TEST_PATTERNS: tuple[str, ...] = (
     "**/test_*.py",
     "**/*_test.py",
     "**/conftest.py",
+    "src/test/**",
+    "**/src/test/**",
+    "**/src/test/java/**",
+    "**/*Test.java",
+    "**/*Tests.java",
+    "**/*IT.java",
+    "**/*Spec.java",
 )
 
 
@@ -156,6 +167,60 @@ class AnalysisSettings:
     file_exclusions: tuple[str, ...] = ()
 
 
+def _strict_json_bool(value: Any, *, default: bool = False) -> bool:
+    """严格接受原生 JSON 布尔值，避免将非空字符串如 "false" 误判为 True"""
+    return value if isinstance(value, bool) else default
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedJavaProject:
+    """单个受信任 Java 项目及其独立绑定的额外执行权限"""
+
+    path: Path
+    allow_wrapper: bool = False
+    allow_online_classpath_export: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为面向状态与 CLI 展示的权限字典"""
+        return {
+            "path": str(self.path),
+            "allowWrapper": self.allow_wrapper,
+            "allowOnlineClasspathExport": self.allow_online_classpath_export,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class JavaTrustSettings:
+    """用户全局控制的 Java 构建执行信任策略（仓库内文件无权提权覆盖）"""
+
+    trusted_projects: tuple[Path, ...] = ()
+    project_permissions: tuple[TrustedJavaProject, ...] = ()
+    allow_wrapper: bool = False
+    allow_online_classpath_export: bool = False
+    classpath_timeout_sec: int = 45
+
+
+@dataclass(frozen=True, slots=True)
+class JavaProjectSettings:
+    """目标项目只读声明的 Java 构建元数据（仅数据提示，不含任何执行提权字段）"""
+
+    source_version: str | None = None
+    jdk_home: str | None = None
+    binaries: tuple[str, ...] = ()
+    test_binaries: tuple[str, ...] = ()
+    libraries: tuple[str, ...] = ()
+    test_libraries: tuple[str, ...] = ()
+    extra_libraries: tuple[str, ...] = ()
+    extra_test_libraries: tuple[str, ...] = ()
+    invalid_binary_entries: tuple[str, ...] = ()
+    invalid_test_binary_entries: tuple[str, ...] = ()
+    invalid_library_entries: tuple[str, ...] = ()
+    invalid_test_library_entries: tuple[str, ...] = ()
+    maven_settings: str | None = None
+    maven_repo_local: str | None = None
+    classpath_export: str = "auto"
+
+
 @dataclass(frozen=True, slots=True)
 class AppConfig:
     """合并配置文件与环境变量后的全局应用配置"""
@@ -163,6 +228,7 @@ class AppConfig:
     paths: AppPaths
     runtime: RuntimeSettings = field(default_factory=RuntimeSettings)
     analysis: AnalysisSettings = field(default_factory=AnalysisSettings)
+    java: JavaTrustSettings = field(default_factory=JavaTrustSettings)
     workspace_roots: tuple[Path, ...] = ()
     rules: dict[str, RuleOverride] = field(default_factory=dict)
 
@@ -187,11 +253,12 @@ class AppConfig:
 
 @dataclass(frozen=True, slots=True)
 class ProjectConfig:
-    """从目标项目 pyproject.toml 解析的只读项目级覆盖配置"""
+    """从目标项目 .code-quality.toml 或 pyproject.toml 解析的只读项目级覆盖配置"""
 
     python_version: str | None = None
     file_exclusions: tuple[str, ...] = ()
     test_patterns: tuple[str, ...] = DEFAULT_TEST_PATTERNS
+    java: JavaProjectSettings = field(default_factory=JavaProjectSettings)
 
 
 def _parse_rules_section(raw_rules: Any) -> dict[str, RuleOverride]:
@@ -201,7 +268,7 @@ def _parse_rules_section(raw_rules: Any) -> dict[str, RuleOverride]:
     for key, value in raw_rules.items():
         if not isinstance(key, str) or not isinstance(value, dict):
             continue
-        is_active = bool(value.get("isActive", True))
+        is_active = _strict_json_bool(value.get("isActive", True), default=True)
         raw_params = value.get("paramValueByKey", {})
         params = (
             {str(k): str(v) for k, v in raw_params.items()} if isinstance(raw_params, dict) else {}
@@ -288,6 +355,242 @@ def _build_analysis_settings(raw_analysis: Any) -> AnalysisSettings:
     )
 
 
+def _parse_project_permissions(
+    raw_rules: Any,
+    trusted: tuple[Path, ...],
+) -> tuple[TrustedJavaProject, ...]:
+    rules_by_path: dict[Path, tuple[bool, bool]] = {}
+    if isinstance(raw_rules, dict):
+        for raw_key, raw_val in raw_rules.items():
+            if not isinstance(raw_key, str) or not raw_key.strip() or not isinstance(raw_val, dict):
+                continue
+            p_obj = Path(raw_key).expanduser()
+            rules_by_path[p_obj] = (
+                _strict_json_bool(raw_val.get("allowWrapper"), default=False),
+                _strict_json_bool(raw_val.get("allowOnlineClasspathExport"), default=False),
+            )
+    entries: list[TrustedJavaProject] = []
+    for t_path in trusted:
+        allow_w, allow_o = rules_by_path.get(t_path, (False, False))
+        entries.append(
+            TrustedJavaProject(
+                path=t_path,
+                allow_wrapper=allow_w,
+                allow_online_classpath_export=allow_o,
+            )
+        )
+    return tuple(entries)
+
+
+def _build_java_trust_settings(raw_java: Any) -> JavaTrustSettings:
+    jv_raw = raw_java if isinstance(raw_java, dict) else {}
+    raw_trusted = jv_raw.get("trustedProjects", [])
+    trusted = (
+        tuple(Path(x).expanduser() for x in raw_trusted if isinstance(x, str) and x.strip())
+        if isinstance(raw_trusted, list)
+        else ()
+    )
+    raw_timeout = jv_raw.get("classpathTimeoutSec", 45)
+    try:
+        timeout_sec = max(5, int(raw_timeout))
+    except (TypeError, ValueError):
+        timeout_sec = 45
+    return JavaTrustSettings(
+        trusted_projects=trusted,
+        project_permissions=_parse_project_permissions(jv_raw.get("trustedProjectRules"), trusted),
+        allow_wrapper=_strict_json_bool(jv_raw.get("allowWrapper"), default=False),
+        allow_online_classpath_export=_strict_json_bool(
+            jv_raw.get("allowOnlineClasspathExport"), default=False
+        ),
+        classpath_timeout_sec=timeout_sec,
+    )
+
+
+_TRUST_POLICY_CACHE: dict[Path, tuple[tuple[int, int] | None, JavaTrustSettings]] = {}
+
+
+def load_java_trust_policy(config_file: Path) -> JavaTrustSettings:
+    """按文件修改时间与大小轻量热读取用户全局 Java 信任授权策略
+
+    每次准备执行外部 Maven 导出前调用，确保用户在其他终端执行
+    `trust add` 或 `trust remove` 后对长驻 MCP 会话下一条请求立即生效。
+
+    Args:
+        config_file: 用户全局 config.json 文件路径。
+
+    Returns:
+        最新的不可变 Java 信任策略对象。
+    """
+    stat_key: tuple[int, int] | None = None
+    try:
+        st = config_file.stat()
+        stat_key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stat_key = None
+
+    cached = _TRUST_POLICY_CACHE.get(config_file)
+    if cached is not None and cached[0] == stat_key:
+        return cached[1]
+
+    if stat_key is None:
+        policy = JavaTrustSettings()
+    else:
+        try:
+            raw_data = _read_config_json(config_file)
+            policy = _build_java_trust_settings(raw_data.get("java"))
+        except CodeQualityMcpError:
+            policy = JavaTrustSettings()
+
+    _TRUST_POLICY_CACHE[config_file] = (stat_key, policy)
+    return policy
+
+
+def _load_existing_trust_rules_map(raw_rules: Any) -> dict[str, dict[str, bool]]:
+    result: dict[str, dict[str, bool]] = {}
+    if not isinstance(raw_rules, dict):
+        return result
+    for raw_key, raw_val in raw_rules.items():
+        if not isinstance(raw_key, str) or not raw_key.strip() or not isinstance(raw_val, dict):
+            continue
+        norm_key = str(Path(raw_key).expanduser().resolve())
+        w_flag = _strict_json_bool(raw_val.get("allowWrapper"), default=False)
+        o_flag = _strict_json_bool(raw_val.get("allowOnlineClasspathExport"), default=False)
+        if w_flag or o_flag:
+            result[norm_key] = {
+                "allowWrapper": w_flag,
+                "allowOnlineClasspathExport": o_flag,
+            }
+    return result
+
+
+def _load_existing_trusted_set(existing_raw: Any) -> set[Path]:
+    if not isinstance(existing_raw, list):
+        return set()
+    return {
+        Path(entry).expanduser().resolve()
+        for entry in existing_raw
+        if isinstance(entry, str) and entry.strip()
+    }
+
+
+def _apply_project_trust_rule(
+    rules_map: dict[str, dict[str, bool]],
+    resolved_add: Path,
+    *,
+    allow_wrapper: bool | None,
+    allow_online_classpath_export: bool | None,
+) -> None:
+    eff_w = bool(allow_wrapper) if allow_wrapper is not None else False
+    eff_o = (
+        bool(allow_online_classpath_export) if allow_online_classpath_export is not None else False
+    )
+    if eff_w or eff_o:
+        rules_map[str(resolved_add)] = {
+            "allowWrapper": eff_w,
+            "allowOnlineClasspathExport": eff_o,
+        }
+    else:
+        rules_map.pop(str(resolved_add), None)
+
+
+def _apply_trust_mutation_to_section(
+    java_sec: dict[str, Any],
+    *,
+    add_path: Path | None,
+    remove_path: Path | None,
+    allow_wrapper: bool | None,
+    allow_online_classpath_export: bool | None,
+) -> None:
+    current_set = _load_existing_trusted_set(java_sec.get("trustedProjects", []))
+    rules_map = _load_existing_trust_rules_map(java_sec.get("trustedProjectRules"))
+
+    if add_path is not None:
+        resolved_add = add_path.expanduser().resolve()
+        current_set.add(resolved_add)
+        _apply_project_trust_rule(
+            rules_map,
+            resolved_add,
+            allow_wrapper=allow_wrapper,
+            allow_online_classpath_export=allow_online_classpath_export,
+        )
+
+    if remove_path is not None:
+        resolved_rm = remove_path.expanduser().resolve()
+        current_set.discard(resolved_rm)
+        rules_map.pop(str(resolved_rm), None)
+
+    if add_path is None and remove_path is None:
+        if allow_wrapper is not None:
+            java_sec["allowWrapper"] = bool(allow_wrapper)
+        if allow_online_classpath_export is not None:
+            java_sec["allowOnlineClasspathExport"] = bool(allow_online_classpath_export)
+
+    sorted_paths = tuple(sorted(current_set, key=lambda p: p.as_posix()))
+    valid_keys = {str(p) for p in sorted_paths}
+    pruned_rules = {k: v for k, v in sorted(rules_map.items()) if k in valid_keys}
+
+    java_sec["trustedProjects"] = [str(p) for p in sorted_paths]
+    if pruned_rules:
+        java_sec["trustedProjectRules"] = pruned_rules
+    else:
+        java_sec.pop("trustedProjectRules", None)
+
+
+def _atomic_write_json(config_file: Path, raw_data: dict[str, Any]) -> None:
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = config_file.parent / f".{config_file.name}.tmp-{uuid.uuid4().hex[:8]}"
+    try:
+        tmp_file.write_text(
+            json.dumps(raw_data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        tmp_file.replace(config_file)
+    finally:
+        tmp_file.unlink(missing_ok=True)
+
+
+def mutate_trusted_projects(
+    config_file: Path,
+    *,
+    add_path: Path | None = None,
+    remove_path: Path | None = None,
+    allow_wrapper: bool | None = None,
+    allow_online_classpath_export: bool | None = None,
+) -> JavaTrustSettings:
+    """原子更新全局 config.json 中的 java 信任授权配置
+
+    Wrapper 与在线回退授权严格绑定到对应的 add_path 项目，绝不扩散至其他或后续加入的受信任项目；
+    仅当 add_path 与 remove_path 均未传入时，才允许显式修改全局默认开关。
+
+    Args:
+        config_file: 用户全局 config.json 路径。
+        add_path: 待加入或更新权限的目录路径（写入前解析为规范物理路径）。
+        remove_path: 待移出信任列表的目录路径（同时清除该项目绑定的额外执行权限）。
+        allow_wrapper: 可选，授权执行项目内 mvnw/mvnw.cmd；传入 add_path 时仅绑定该项目。
+        allow_online_classpath_export: 可选，授权离线失败后回退在线导出；
+            传入 add_path 时仅绑定该项目。
+
+    Returns:
+        更新后的最新不可变 JavaTrustSettings 策略对象。
+    """
+    raw_data = _read_config_json(config_file)
+    java_sec = raw_data.get("java")
+    if not isinstance(java_sec, dict):
+        java_sec = {}
+        raw_data["java"] = java_sec
+
+    _apply_trust_mutation_to_section(
+        java_sec,
+        add_path=add_path,
+        remove_path=remove_path,
+        allow_wrapper=allow_wrapper,
+        allow_online_classpath_export=allow_online_classpath_export,
+    )
+    _atomic_write_json(config_file, raw_data)
+    _TRUST_POLICY_CACHE.pop(config_file, None)
+    return load_java_trust_policy(config_file)
+
+
 def load_app_config(paths: AppPaths | None = None) -> AppConfig:
     """读取全局配置文件并叠加环境变量覆盖
 
@@ -317,6 +620,7 @@ def load_app_config(paths: AppPaths | None = None) -> AppConfig:
         paths=resolved_paths,
         runtime=_build_runtime_settings(raw_data.get("runtime")),
         analysis=_build_analysis_settings(raw_data.get("analysis")),
+        java=_build_java_trust_settings(raw_data.get("java")),
         workspace_roots=tuple(env_roots or cfg_roots),
         rules=_parse_rules_section(raw_data.get("rules")),
     )
@@ -343,11 +647,81 @@ def _extract_python_version(data: dict[str, Any], cq_section: dict[str, Any]) ->
     return None
 
 
-def load_project_config(project_root: Path) -> ProjectConfig:
-    """从目标项目根目录的 pyproject.toml 提取只读分析配置
+def _str_tuple(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return ()
+    return tuple(str(x).strip() for x in raw if isinstance(x, str) and x.strip())
 
-    支持自动推断 project.requires-python 的最小 Python 主次版本，
-    并读取可选的 [tool.code-quality-mcp] 覆盖项。
+
+def _opt_str(raw: Any) -> str | None:
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _parse_path_list_strict(raw: Any, field_name: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """严格解析路径字符串数组，保留全部非法类型或空条目供上层拒绝升档"""
+    if raw is None:
+        return (), ()
+    if not isinstance(raw, list):
+        return (), (f"{field_name}(必须为字符串数组)",)
+    valid: list[str] = []
+    invalid: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            valid.append(item.strip())
+        else:
+            invalid.append(f"{field_name}[{item!r}]")
+    return tuple(valid), tuple(invalid)
+
+
+def _parse_java_project_settings(raw_java: Any) -> JavaProjectSettings:
+    sec = raw_java if isinstance(raw_java, dict) else {}
+    raw_export = str(sec.get("classpath_export", "auto")).strip().lower()
+    export_mode = raw_export if raw_export in {"auto", "offline_only", "disabled"} else "auto"
+
+    bins, bad_bins = _parse_path_list_strict(sec.get("binaries"), "binaries")
+    tbins, bad_tbins = _parse_path_list_strict(sec.get("test_binaries"), "test_binaries")
+    libs, bad_libs = _parse_path_list_strict(sec.get("libraries"), "libraries")
+    elibs, bad_elibs = _parse_path_list_strict(sec.get("extra_libraries"), "extra_libraries")
+    tlibs, bad_tlibs = _parse_path_list_strict(sec.get("test_libraries"), "test_libraries")
+    etlibs, bad_etlibs = _parse_path_list_strict(
+        sec.get("extra_test_libraries"), "extra_test_libraries"
+    )
+    return JavaProjectSettings(
+        source_version=_opt_str(sec.get("source_version")),
+        jdk_home=_opt_str(sec.get("jdk_home")),
+        binaries=bins,
+        test_binaries=tbins,
+        libraries=libs,
+        test_libraries=tlibs,
+        extra_libraries=elibs,
+        extra_test_libraries=etlibs,
+        invalid_binary_entries=bad_bins,
+        invalid_test_binary_entries=bad_tbins,
+        invalid_library_entries=(*bad_libs, *bad_elibs),
+        invalid_test_library_entries=(*bad_tlibs, *bad_etlibs),
+        maven_settings=_opt_str(sec.get("maven_settings")),
+        maven_repo_local=_opt_str(sec.get("maven_repo_local")),
+        classpath_export=export_mode,
+    )
+
+
+def _read_toml_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        loaded = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def load_project_config(project_root: Path) -> ProjectConfig:
+    """从目标项目根目录的 .code-quality.toml 与 pyproject.toml 提取只读分析配置
+
+    配置优先级为 .code-quality.toml > pyproject.toml [tool.code-quality-mcp] > 默认值。
+    项目内配置文件只允许声明只读元数据与路径提示，绝不授予执行构建命令的信任权限。
 
     Args:
         project_root: 目标项目根目录。
@@ -355,31 +729,33 @@ def load_project_config(project_root: Path) -> ProjectConfig:
     Returns:
         解析得到的项目级配置对象；文件缺失或解析失败时安全降级为默认配置。
     """
-    pyproject_path = project_root / "pyproject.toml"
-    if not pyproject_path.is_file():
-        return ProjectConfig()
-
-    try:
-        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return ProjectConfig()
-
-    tool_section = data.get("tool")
+    py_data = _read_toml_dict(project_root / "pyproject.toml")
+    tool_section = py_data.get("tool")
     raw_cq = tool_section.get("code-quality-mcp") if isinstance(tool_section, dict) else None
     cq_section = raw_cq if isinstance(raw_cq, dict) else {}
 
-    raw_excl = cq_section.get("file_exclusions")
-    exclusions = tuple(str(x) for x in raw_excl) if isinstance(raw_excl, list) else ()
+    cq_data = _read_toml_dict(project_root / PROJECT_CONFIG_FILENAME)
+    raw_cq_proj = cq_data.get("project")
+    cq_proj: dict[str, Any] = raw_cq_proj if isinstance(raw_cq_proj, dict) else {}
+    raw_cq_java = cq_data.get("java")
+    cq_java: dict[str, Any] = raw_cq_java if isinstance(raw_cq_java, dict) else {}
 
-    raw_tests = cq_section.get("test_patterns")
-    test_patterns = (
-        tuple(str(x) for x in raw_tests)
-        if isinstance(raw_tests, list) and raw_tests
-        else DEFAULT_TEST_PATTERNS
-    )
+    py_excl = _str_tuple(cq_section.get("file_exclusions"))
+    cq_excl = _str_tuple(cq_proj.get("file_exclusions"))
+    exclusions = tuple(dict.fromkeys((*py_excl, *cq_excl)))
+
+    cq_tests = _str_tuple(cq_proj.get("test_patterns"))
+    py_tests = _str_tuple(cq_section.get("test_patterns"))
+    if cq_tests:
+        test_patterns = tuple(dict.fromkeys((*DEFAULT_TEST_PATTERNS, *cq_tests)))
+    elif py_tests:
+        test_patterns = py_tests
+    else:
+        test_patterns = DEFAULT_TEST_PATTERNS
 
     return ProjectConfig(
-        python_version=_extract_python_version(data, cq_section),
+        python_version=_extract_python_version(py_data, cq_section),
         file_exclusions=exclusions,
         test_patterns=test_patterns,
+        java=_parse_java_project_settings(cq_java or cq_section.get("java")),
     )

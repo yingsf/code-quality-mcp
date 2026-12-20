@@ -1,6 +1,6 @@
 """内置权威工程规范读取与版本哈希摘要模块
 
-随包维护《Python 架构代码评审规范》与《Python 注释与 Docstring 规范》唯一权威正文，
+随包维护 Python 与 Java 双语架构评审及中文注释/Javadoc 四册唯一权威正文，
 确保跨平台离线自包含运行，不依赖任何外部目录。
 """
 
@@ -18,6 +18,15 @@ SKILL_BUNDLE_DIR = _RESOURCES_DIR / "skill_bundle"
 
 ARCH_REVIEW_FILENAME = "python-arch-review.md"
 DOCSTRING_SPEC_FILENAME = "python-docstring-spec.md"
+JAVA_ARCH_REVIEW_FILENAME = "java-arch-review.md"
+JAVA_JAVADOC_SPEC_FILENAME = "java-javadoc-spec.md"
+
+_STANDARD_FILENAMES: dict[str, str] = {
+    "arch_review": ARCH_REVIEW_FILENAME,
+    "docstring_spec": DOCSTRING_SPEC_FILENAME,
+    "java_arch_review": JAVA_ARCH_REVIEW_FILENAME,
+    "java_javadoc_spec": JAVA_JAVADOC_SPEC_FILENAME,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +53,7 @@ def load_bundled_standard(key: str) -> StandardDocumentInfo:
     """加载随包内置的权威规范全文与版本摘要
 
     Args:
-        key: 规范键名，支持 arch_review 或 docstring_spec。
+        key: 规范键名，支持 arch_review、docstring_spec、java_arch_review 或 java_javadoc_spec。
 
     Returns:
         包含规范全文、行数与 SHA-256 的结构化信息对象。
@@ -52,16 +61,12 @@ def load_bundled_standard(key: str) -> StandardDocumentInfo:
     Raises:
         CodeQualityMcpError: 当键名未知或内置资源文件缺失时抛出。
     """
-    filename_map = {
-        "arch_review": ARCH_REVIEW_FILENAME,
-        "docstring_spec": DOCSTRING_SPEC_FILENAME,
-    }
-    if key not in filename_map:
+    filename = _STANDARD_FILENAMES.get(key)
+    if filename is None:
         raise CodeQualityMcpError(
             ErrorCode.BAD_REQUEST,
             f"未知的规范标识: {key}",
         )
-    filename = filename_map[key]
     target = STANDARDS_DIR / filename
     if not target.is_file():
         raise CodeQualityMcpError(
@@ -80,8 +85,5 @@ def load_bundled_standard(key: str) -> StandardDocumentInfo:
 
 
 def get_all_standards_status() -> dict[str, dict[str, object]]:
-    """获取全部内置权威规范的版本状态摘要"""
-    return {
-        key: load_bundled_standard(key).to_metadata_dict()
-        for key in ("arch_review", "docstring_spec")
-    }
+    """获取全部四册内置权威规范的版本状态摘要"""
+    return {key: load_bundled_standard(key).to_metadata_dict() for key in _STANDARD_FILENAMES}

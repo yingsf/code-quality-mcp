@@ -33,8 +33,19 @@ from code_quality_mcp.backends.sonar_sloop.protocol import (
 from code_quality_mcp.backends.sonar_sloop.rpc import JsonRpcConnection
 from code_quality_mcp.backends.sonar_sloop.win_job import WinJobBinding, bind_child_process_to_job
 from code_quality_mcp.config import AppConfig, ProjectConfig, load_project_config
+from code_quality_mcp.core.capabilities import build_capability_snapshot
 from code_quality_mcp.core.git_changes import collect_project_files
-from code_quality_mcp.core.path_utils import resolve_clean_path, to_file_uri
+from code_quality_mcp.core.java_project import (
+    JavaProjectContext,
+    clear_java_classpath_cache,
+    resolve_java_project_context,
+)
+from code_quality_mcp.core.path_utils import (
+    is_subpath,
+    is_test_file,
+    resolve_clean_path,
+    to_file_uri,
+)
 from code_quality_mcp.errors import CodeQualityMcpError, ErrorCode
 from code_quality_mcp.quality.models import RuleExplanation, SourceFinding
 from code_quality_mcp.runtime.assets import (
@@ -48,6 +59,61 @@ logger = logging.getLogger(__name__)
 
 SLOOP_MAIN_CLASS = "org.sonarsource.sonarlint.core.backend.cli.SonarLintServerCli"
 TransportFactory = Callable[[ResolvedRuntimeAssets], tuple[JsonRpcConnection, Any]]
+ORPHAN_DRAIN_TIMEOUT_SEC = 1.5
+_JAVA_EXT = ".java"
+
+
+@dataclass(frozen=True, slots=True)
+class SloopBatchLogSummary:
+    """单次分析窗口内从 SLOOP log 通知提取的语义与解析告警摘要"""
+
+    unresolved_types_warn_count: int = 0
+    parse_error_log_count: int = 0
+    missing_classpath_warn_count: int = 0
+    log_window_complete: bool = True
+    sample_warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SloopAnalysisOutcome:
+    """SLOOP 完整分析返回结果（含检出、日志告警摘要与 Java 构建上下文）"""
+
+    findings: list[SourceFinding]
+    failed_files: list[str]
+    batch_errors: list[str]
+    log_summary: SloopBatchLogSummary
+    java_context: JavaProjectContext | None
+    java_rules_loaded: int
+
+
+@dataclass(slots=True)
+class _BatchLogCollector:
+    unresolved_types_warn_count: int = 0
+    parse_error_log_count: int = 0
+    missing_classpath_warn_count: int = 0
+    sample_warnings: list[str] = field(default_factory=list)
+
+    def record(self, level: str, message: str) -> None:
+        if level not in {"WARN", "ERROR"}:
+            return
+        lower = message.lower()
+        hit = False
+        if "unresolved imports/types" in lower or "unresolved type" in lower:
+            self.unresolved_types_warn_count += 1
+            hit = True
+        if "missing 'sonar.java.binaries'" in lower or "missing 'sonar.java.libraries'" in lower:
+            self.missing_classpath_warn_count += 1
+            hit = True
+        if (
+            "unable to parse" in lower
+            or "parse error" in lower
+            or "syntax error" in lower
+            or "failed to analyze" in lower
+        ):
+            self.parse_error_log_count += 1
+            hit = True
+        if hit and len(self.sample_warnings) < 5:
+            self.sample_warnings.append(f"[{level}] {message[:200]}")
 
 
 @dataclass(slots=True)
@@ -55,15 +121,57 @@ class _ScopeState:
     scope_id: str
     project_root: Path
     project_config: ProjectConfig
-    snapshot: dict[str, tuple[int, int]] = field(default_factory=dict)
+    snapshot: dict[str, tuple[int, int, bool]] = field(default_factory=dict)
     path_by_uri: dict[str, Path] = field(default_factory=dict)
+    file_is_test_by_uri: dict[str, bool] = field(default_factory=dict)
     list_files_done: asyncio.Event = field(default_factory=asyncio.Event)
+    active_java_props: dict[str, str] = field(default_factory=dict)
 
 
 def make_scope_id(project_root: Path) -> str:
     """为规范化后的项目根目录生成确定性的 16 位十六进制 Scope ID"""
     resolved = resolve_clean_path(project_root)
     return "scope-" + hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+
+
+def _compute_file_is_test(
+    file_path: Path,
+    *,
+    resolved_root: Path,
+    proj_cfg: ProjectConfig,
+    java_context: JavaProjectContext | None,
+) -> bool:
+    if java_context is not None and file_path.suffix.lower() == _JAVA_EXT:
+        if file_path in java_context.file_is_test:
+            return java_context.file_is_test[file_path]
+        if is_subpath(file_path, java_context.build_root):
+            return is_test_file(
+                file_path, java_context.build_root, java_context.effective_test_patterns
+            )
+    return is_test_file(file_path, resolved_root, proj_cfg.test_patterns)
+
+
+def _attach_is_test_to_snapshot(
+    raw_snapshot: dict[str, tuple[int, int]],
+    path_by_uri: dict[str, Path],
+    *,
+    resolved_root: Path,
+    proj_cfg: ProjectConfig,
+    java_context: JavaProjectContext | None,
+) -> tuple[dict[str, tuple[int, int, bool]], dict[str, bool]]:
+    typed_snapshot: dict[str, tuple[int, int, bool]] = {}
+    file_is_test_by_uri: dict[str, bool] = {}
+    for uri, (mtime_ns, size) in raw_snapshot.items():
+        path_obj = path_by_uri[uri]
+        is_test = _compute_file_is_test(
+            path_obj,
+            resolved_root=resolved_root,
+            proj_cfg=proj_cfg,
+            java_context=java_context,
+        )
+        typed_snapshot[uri] = (mtime_ns, size, is_test)
+        file_is_test_by_uri[uri] = is_test
+    return typed_snapshot, file_is_test_by_uri
 
 
 def _stat_files_snapshot(
@@ -126,6 +234,9 @@ class SloopProcessManager:
         self._assets: ResolvedRuntimeAssets | None = None
         self._loaded_generation: str | None = None
         self._scopes: OrderedDict[str, _ScopeState] = OrderedDict()
+        self._active_log_collector: _BatchLogCollector | None = None
+        self._orphaned_inflight_future: asyncio.Future[Any] | None = None
+        self._java_rules_loaded: int = 0
 
     @property
     def is_running(self) -> bool:
@@ -179,11 +290,8 @@ class SloopProcessManager:
         self._register_callbacks(rpc)
         rpc.start()
 
-        enabled_langs = (
-            self._config.runtime.enabled_languages
-            if self._config.runtime.enabled_languages is not None
-            else assets.enabled_languages
-        )
+        snapshot = build_capability_snapshot(self._config, assets)
+        enabled_langs = tuple(sorted(snapshot.effective_sonar_languages))
         init_params = build_initialize_params(
             storage_root=self._config.paths.sloop_storage_dir,
             work_dir=self._config.paths.sloop_work_dir,
@@ -215,7 +323,30 @@ class SloopProcessManager:
         self._rpc = rpc
         self._assets = assets
         self._loaded_generation = assets.manifest_generation
+        self._java_rules_loaded = await self._probe_loaded_java_rule_count(rpc, enabled_langs)
         return rpc, assets
+
+    async def _probe_loaded_java_rule_count(
+        self,
+        rpc: JsonRpcConnection,
+        enabled_langs: tuple[str, ...],
+    ) -> int:
+        if "JAVA" not in enabled_langs:
+            return 0
+        try:
+            resp = await rpc.send_request(
+                "rule/listAllStandaloneRulesDefinitions",
+                {},
+                timeout_ms=min(self._config.analysis.rpc_timeout_ms, 15000),
+            )
+        except CodeQualityMcpError:
+            return 0
+        if not isinstance(resp, dict):
+            return 0
+        by_key = resp.get("rulesByKey")
+        if not isinstance(by_key, dict):
+            return 0
+        return sum(1 for k in by_key if isinstance(k, str) and k.startswith("java:"))
 
     async def _spawn_real_jvm(self, assets: ResolvedRuntimeAssets) -> JsonRpcConnection:
         paths = self._config.paths
@@ -314,8 +445,9 @@ class SloopProcessManager:
                 project_root=scope.project_root,
                 scope_id=scope.scope_id,
                 test_patterns=scope.project_config.test_patterns,
+                is_test_override=scope.file_is_test_by_uri.get(uri),
             )
-            for path in scope.path_by_uri.values()
+            for uri, path in scope.path_by_uri.items()
         ]
         scope.list_files_done.set()
         return {"files": dtos}
@@ -330,17 +462,23 @@ class SloopProcessManager:
     def _on_inferred_props(self, params: Any) -> dict[str, Any]:
         scope = self._lookup_scope_from_params(params)
         props: dict[str, str] = {}
-        if scope is not None and scope.project_config.python_version:
-            props["sonar.python.version"] = scope.project_config.python_version
+        if scope is not None:
+            if scope.project_config.python_version:
+                props["sonar.python.version"] = scope.project_config.python_version
+            if scope.active_java_props:
+                props.update(scope.active_java_props)
         return {"properties": props}
 
-    @staticmethod
-    def _on_log(params: Any) -> None:
+    def _on_log(self, params: Any) -> None:
         if not isinstance(params, dict):
             return
         lvl = str(params.get("level") or "").upper()
         msg = str(params.get("message") or "").strip()
-        if msg and lvl in {"ERROR", "WARN"}:
+        if not msg:
+            return
+        if self._active_log_collector is not None:
+            self._active_log_collector.record(lvl, msg)
+        if lvl in {"ERROR", "WARN"}:
             logger.debug("[sloop-%s] %s", lvl.lower(), msg)
 
     def _register_callbacks(self, rpc: JsonRpcConnection) -> None:
@@ -362,6 +500,7 @@ class SloopProcessManager:
         assets: ResolvedRuntimeAssets,
         project_root: Path,
         target_files: Sequence[Path],
+        java_context: JavaProjectContext | None = None,
     ) -> _ScopeState:
         resolved_root = resolve_clean_path(project_root)
         scope_id = make_scope_id(resolved_root)
@@ -380,9 +519,16 @@ class SloopProcessManager:
         for tgt in target_files:
             merged_file_map[resolve_clean_path(tgt)] = None
 
-        current_snapshot, current_paths = await asyncio.to_thread(
+        raw_snapshot, current_paths = await asyncio.to_thread(
             _stat_files_snapshot,
             list(merged_file_map.keys()),
+        )
+        current_snapshot, current_is_test = _attach_is_test_to_snapshot(
+            raw_snapshot,
+            current_paths,
+            resolved_root=resolved_root,
+            proj_cfg=proj_cfg,
+            java_context=java_context,
         )
 
         existing = self._scopes.get(scope_id)
@@ -394,6 +540,7 @@ class SloopProcessManager:
                 project_config=proj_cfg,
                 snapshot=current_snapshot,
                 path_by_uri=current_paths,
+                file_is_test_by_uri=current_is_test,
             )
             self._scopes[scope_id] = state
             await rpc.send_notification(
@@ -415,8 +562,9 @@ class SloopProcessManager:
         changed_dtos: list[dict[str, Any]] = []
         removed_uris: list[str] = [uri for uri in old_snapshot if uri not in current_snapshot]
 
-        for uri, stat_pair in current_snapshot.items():
+        for uri, stat_triple in current_snapshot.items():
             path_obj = current_paths[uri]
+            is_test_flag = current_is_test[uri]
             if uri not in old_snapshot:
                 added_dtos.append(
                     build_client_file_dto(
@@ -424,20 +572,23 @@ class SloopProcessManager:
                         project_root=resolved_root,
                         scope_id=scope_id,
                         test_patterns=proj_cfg.test_patterns,
+                        is_test_override=is_test_flag,
                     )
                 )
-            elif old_snapshot[uri] != stat_pair or uri in target_uris:
+            elif old_snapshot[uri] != stat_triple or uri in target_uris:
                 changed_dtos.append(
                     build_client_file_dto(
                         path_obj,
                         project_root=resolved_root,
                         scope_id=scope_id,
                         test_patterns=proj_cfg.test_patterns,
+                        is_test_override=is_test_flag,
                     )
                 )
 
         existing.snapshot = current_snapshot
         existing.path_by_uri = current_paths
+        existing.file_is_test_by_uri = current_is_test
 
         if added_dtos or changed_dtos or removed_uris:
             await rpc.send_notification(
@@ -462,6 +613,190 @@ class SloopProcessManager:
             except CodeQualityMcpError:
                 break
 
+    async def _drain_or_recycle_orphaned_unlocked(self) -> None:
+        """在启动下一批分析前隔离上次在途被取消的远端任务，防止跨批日志串扰
+
+        仅在旧请求真实结束或 JVM 实例完成回收后才清除跟踪句柄；
+        若在排空等待期间本协程再次被取消，保留原有句柄交由后续请求继续隔离。
+        """
+        orphan = self._orphaned_inflight_future
+        if orphan is None:
+            return
+        if orphan.done():
+            self._orphaned_inflight_future = None
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(orphan), timeout=ORPHAN_DRAIN_TIMEOUT_SEC)
+        except TimeoutError:
+            logger.warning(
+                "上次被取消的 SLOOP 分析在 %.1fs 内未结束，正在回收重启引擎实例",
+                ORPHAN_DRAIN_TIMEOUT_SEC,
+            )
+            await self._shutdown_unlocked()
+            self._orphaned_inflight_future = None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # 被遗弃的旧请求返回异常代表远端已结束，可安全清除句柄
+            self._orphaned_inflight_future = None
+        else:
+            self._orphaned_inflight_future = None
+
+    def _build_batch_plan(
+        self,
+        file_paths: Sequence[Path],
+        java_context: JavaProjectContext | None,
+    ) -> list[tuple[list[Path], dict[str, str]]]:
+        batch_size = self._config.analysis.batch_size
+        non_java = [p for p in file_paths if p.suffix.lower() != _JAVA_EXT]
+        java_files = [p for p in file_paths if p.suffix.lower() == _JAVA_EXT]
+
+        plan: list[tuple[list[Path], dict[str, str]]] = []
+        for idx in range(0, len(non_java), batch_size):
+            plan.append((non_java[idx : idx + batch_size], {}))
+
+        if not java_files:
+            return plan
+
+        if java_context is None:
+            for idx in range(0, len(java_files), batch_size):
+                plan.append((java_files[idx : idx + batch_size], {}))
+            return plan
+
+        by_module: dict[str, list[Path]] = {}
+        for jf in java_files:
+            mod = java_context.module_for_file(jf)
+            by_module.setdefault(mod.module_rel_path, []).append(jf)
+
+        for mod_key in sorted(by_module):
+            mod_ctx = java_context.modules[mod_key]
+            mod_props = mod_ctx.to_sonar_properties(java_context.jdk_home)
+            mod_files = by_module[mod_key]
+            for idx in range(0, len(mod_files), batch_size):
+                plan.append((mod_files[idx : idx + batch_size], mod_props))
+        return plan
+
+    async def _resolve_optional_java_context(
+        self,
+        resolved_root: Path,
+        file_paths: Sequence[Path],
+        bundled_java_bin: Path | None,
+    ) -> JavaProjectContext | None:
+        if not any(p.suffix.lower() == _JAVA_EXT for p in file_paths):
+            return None
+        eff_java_bin = bundled_java_bin
+        if eff_java_bin is None:
+            with contextlib.suppress(CodeQualityMcpError):
+                eff_java_bin = self._resolve_current_assets().java_bin
+        proj_cfg = load_project_config(resolved_root)
+        # 在 _op_lock 外部执行 Maven 依赖推导，避免阻塞其他项目的分析请求
+        return await resolve_java_project_context(
+            resolved_root,
+            file_paths,
+            app_config=self._config,
+            project_cfg=proj_cfg,
+            bundled_java_bin=eff_java_bin,
+        )
+
+    async def analyze_files_detailed(
+        self,
+        file_paths: Sequence[Path],
+        project_root: Path,
+        *,
+        include_raw: bool = False,
+        bundled_java_bin: Path | None = None,
+    ) -> SloopAnalysisOutcome:
+        """在锁外解析 Java 构建上下文，在串行锁内按模块隔离分批执行分析并采集语义日志"""
+        if not file_paths:
+            return SloopAnalysisOutcome(
+                findings=[],
+                failed_files=[],
+                batch_errors=[],
+                log_summary=SloopBatchLogSummary(),
+                java_context=None,
+                java_rules_loaded=self._java_rules_loaded,
+            )
+
+        resolved_root = resolve_clean_path(project_root)
+        java_context = await self._resolve_optional_java_context(
+            resolved_root, file_paths, bundled_java_bin
+        )
+        batch_plan = self._build_batch_plan(file_paths, java_context)
+
+        async with self._op_lock:
+            await self._drain_or_recycle_orphaned_unlocked()
+            rpc, assets = await self._ensure_started_unlocked()
+            scope = await self._ensure_scope_and_sync_unlocked(
+                rpc, assets, resolved_root, file_paths, java_context=java_context
+            )
+            return await self._execute_batch_plan_unlocked(
+                batch_plan=batch_plan,
+                resolved_root=resolved_root,
+                scope=scope,
+                include_raw=include_raw,
+                java_context=java_context,
+            )
+
+    async def _execute_batch_plan_unlocked(
+        self,
+        *,
+        batch_plan: list[tuple[list[Path], dict[str, str]]],
+        resolved_root: Path,
+        scope: _ScopeState,
+        include_raw: bool,
+        java_context: JavaProjectContext | None,
+    ) -> SloopAnalysisOutcome:
+        findings: list[SourceFinding] = []
+        failed_files: list[str] = []
+        batch_errors: list[str] = []
+        total_unresolved = 0
+        total_parse_err = 0
+        total_missing_cp = 0
+        sample_warnings: list[str] = []
+        window_complete = True
+
+        for batch, java_props in batch_plan:
+            (
+                batch_findings,
+                batch_failed,
+                batch_err,
+                batch_logs,
+            ) = await self._run_batch_with_self_heal(
+                batch=batch,
+                project_root=resolved_root,
+                scope=scope,
+                include_raw=include_raw,
+                java_props=java_props,
+                java_context=java_context,
+            )
+            findings.extend(batch_findings)
+            failed_files.extend(batch_failed)
+            if batch_err:
+                batch_errors.append(batch_err)
+            total_unresolved += batch_logs.unresolved_types_warn_count
+            total_parse_err += batch_logs.parse_error_log_count
+            total_missing_cp += batch_logs.missing_classpath_warn_count
+            window_complete = window_complete and batch_logs.log_window_complete
+            for warn in batch_logs.sample_warnings:
+                if len(sample_warnings) < 5:
+                    sample_warnings.append(warn)
+            scope = self._scopes.get(scope.scope_id, scope)
+
+        return SloopAnalysisOutcome(
+            findings=findings,
+            failed_files=failed_files,
+            batch_errors=batch_errors,
+            log_summary=SloopBatchLogSummary(
+                unresolved_types_warn_count=total_unresolved,
+                parse_error_log_count=total_parse_err,
+                missing_classpath_warn_count=total_missing_cp,
+                log_window_complete=window_complete,
+                sample_warnings=tuple(sample_warnings),
+            ),
+            java_context=java_context,
+            java_rules_loaded=self._java_rules_loaded,
+        )
+
     async def analyze_files(
         self,
         file_paths: Sequence[Path],
@@ -474,37 +809,87 @@ class SloopProcessManager:
         Returns:
             三元组 (检出列表, 失败文件列表, 批次错误消息列表)。
         """
-        if not file_paths:
-            return [], [], []
+        outcome = await self.analyze_files_detailed(
+            file_paths,
+            project_root,
+            include_raw=include_raw,
+        )
+        return outcome.findings, outcome.failed_files, outcome.batch_errors
 
-        async with self._op_lock:
-            rpc, assets = await self._ensure_started_unlocked()
+    async def _send_single_batch_unlocked(
+        self,
+        *,
+        batch: Sequence[Path],
+        project_root: Path,
+        scope: _ScopeState,
+        include_raw: bool,
+        java_props: dict[str, str],
+        java_context: JavaProjectContext | None,
+        collector: _BatchLogCollector,
+        on_sent_future: Callable[[asyncio.Future[Any]], None],
+    ) -> tuple[list[SourceFinding], list[str], str | None, SloopBatchLogSummary]:
+        await self._drain_or_recycle_orphaned_unlocked()
+        rpc, assets = await self._ensure_started_unlocked()
+        if scope.scope_id not in self._scopes:
             scope = await self._ensure_scope_and_sync_unlocked(
-                rpc, assets, project_root, file_paths
+                rpc, assets, project_root, batch, java_context=java_context
             )
 
-            batch_size = self._config.analysis.batch_size
-            findings: list[SourceFinding] = []
-            failed_files: list[str] = []
-            batch_errors: list[str] = []
+        scope.active_java_props = dict(java_props)
+        extra_props: dict[str, str] = {}
+        if scope.project_config.python_version:
+            extra_props["sonar.python.version"] = scope.project_config.python_version
+        if java_props:
+            extra_props.update(java_props)
 
-            for start in range(0, len(file_paths), batch_size):
-                batch = file_paths[start : start + batch_size]
-                batch_findings, batch_failed, batch_err = await self._run_batch_with_self_heal(
-                    batch=batch,
-                    project_root=project_root,
-                    scope=scope,
-                    include_raw=include_raw,
-                )
-                findings.extend(batch_findings)
-                failed_files.extend(batch_failed)
-                if batch_err:
-                    batch_errors.append(batch_err)
-                refreshed = self._scopes.get(scope.scope_id)
-                if refreshed is not None:
-                    scope = refreshed
+        self._active_log_collector = collector
+        response = await rpc.send_request(
+            "analysis/analyzeFilesAndTrack",
+            {
+                "configurationScopeId": scope.scope_id,
+                "analysisId": str(uuid.uuid4()),
+                "filesToAnalyze": [to_file_uri(p) for p in batch],
+                "extraProperties": extra_props,
+                "shouldFetchServerIssues": False,
+            },
+            timeout_ms=self._config.analysis.rpc_timeout_ms,
+            on_sent_future=on_sent_future,
+        )
+        findings, failed, err = _parse_analyze_response(response, include_raw=include_raw)
+        return (
+            findings,
+            failed,
+            err,
+            SloopBatchLogSummary(
+                unresolved_types_warn_count=collector.unresolved_types_warn_count,
+                parse_error_log_count=collector.parse_error_log_count,
+                missing_classpath_warn_count=collector.missing_classpath_warn_count,
+                log_window_complete=True,
+                sample_warnings=tuple(collector.sample_warnings),
+            ),
+        )
 
-            return findings, failed_files, batch_errors
+    async def _handle_batch_rpc_error_unlocked(
+        self,
+        exc: CodeQualityMcpError,
+        *,
+        attempt: int,
+        batch: Sequence[Path],
+    ) -> tuple[list[SourceFinding], list[str], str | None, SloopBatchLogSummary] | None:
+        recoverable = exc.code in {ErrorCode.SLOOP_CRASHED, ErrorCode.SLOOP_RPC_TIMEOUT}
+        if attempt == 0 and recoverable:
+            logger.warning("SLOOP 批次分析触发可恢复异常 (%s)，正在自动重建进程重试", exc.code)
+            await self._shutdown_unlocked()
+            return None
+        # 最终 RPC 超时必须立即回收脏 JVM 实例，防止在途远端任务污染下一批日志通道
+        if exc.code == ErrorCode.SLOOP_RPC_TIMEOUT:
+            await self._shutdown_unlocked()
+        return (
+            [],
+            [str(p) for p in batch],
+            f"{exc.code}: {exc.message}",
+            SloopBatchLogSummary(log_window_complete=False),
+        )
 
     async def _run_batch_with_self_heal(
         self,
@@ -513,41 +898,46 @@ class SloopProcessManager:
         project_root: Path,
         scope: _ScopeState,
         include_raw: bool,
-    ) -> tuple[list[SourceFinding], list[str], str | None]:
+        java_props: dict[str, str],
+        java_context: JavaProjectContext | None,
+    ) -> tuple[list[SourceFinding], list[str], str | None, SloopBatchLogSummary]:
         for attempt in range(2):
+            collector = _BatchLogCollector()
+            sent_future: asyncio.Future[Any] | None = None
+
+            def _record_sent(fut: asyncio.Future[Any]) -> None:
+                nonlocal sent_future
+                sent_future = fut
+
             try:
-                rpc, assets = await self._ensure_started_unlocked()
-                if scope.scope_id not in self._scopes:
-                    scope = await self._ensure_scope_and_sync_unlocked(
-                        rpc, assets, project_root, batch
-                    )
-
-                extra_props: dict[str, str] = {}
-                if scope.project_config.python_version:
-                    extra_props["sonar.python.version"] = scope.project_config.python_version
-
-                response = await rpc.send_request(
-                    "analysis/analyzeFilesAndTrack",
-                    {
-                        "configurationScopeId": scope.scope_id,
-                        "analysisId": str(uuid.uuid4()),
-                        "filesToAnalyze": [to_file_uri(p) for p in batch],
-                        "extraProperties": extra_props,
-                        "shouldFetchServerIssues": False,
-                    },
-                    timeout_ms=self._config.analysis.rpc_timeout_ms,
+                return await self._send_single_batch_unlocked(
+                    batch=batch,
+                    project_root=project_root,
+                    scope=scope,
+                    include_raw=include_raw,
+                    java_props=java_props,
+                    java_context=java_context,
+                    collector=collector,
+                    on_sent_future=_record_sent,
                 )
-                return _parse_analyze_response(response, include_raw=include_raw)
+            except asyncio.CancelledError:
+                if sent_future is not None and not sent_future.done():
+                    self._orphaned_inflight_future = sent_future
+                raise
             except CodeQualityMcpError as exc:
-                recoverable = exc.code in {ErrorCode.SLOOP_CRASHED, ErrorCode.SLOOP_RPC_TIMEOUT}
-                if attempt == 0 and recoverable:
-                    logger.warning(
-                        "SLOOP 批次分析触发可恢复异常 (%s)，正在自动重建进程重试", exc.code
-                    )
-                    await self._shutdown_unlocked()
-                    continue
-                return [], [str(p) for p in batch], f"{exc.code}: {exc.message}"
-        return [], [str(p) for p in batch], "SLOOP 批次重试失败"
+                err_outcome = await self._handle_batch_rpc_error_unlocked(
+                    exc, attempt=attempt, batch=batch
+                )
+                if err_outcome is not None:
+                    return err_outcome
+            finally:
+                self._active_log_collector = None
+        return (
+            [],
+            [str(p) for p in batch],
+            "SLOOP 批次重试失败",
+            SloopBatchLogSummary(log_window_complete=False),
+        )
 
     async def explain_rule(self, rule_key: str) -> RuleExplanation | None:
         """调用 SLOOP rule/getStandaloneRuleDetails 查询离线规则说明"""
@@ -595,12 +985,18 @@ class SloopProcessManager:
         *,
         restart_engine: bool = False,
     ) -> dict[str, Any]:
-        """清理单个项目的 Scope 缓存或平滑重启整个 SLOOP 引擎"""
+        """清理单个项目的 Scope 缓存与 Java classpath 缓存，或平滑重启整个 SLOOP 引擎"""
+        cleared_java = clear_java_classpath_cache(self._config.paths.cache_dir, project_root)
         async with self._op_lock:
             if restart_engine or project_root is None:
                 was_running = self.is_running
                 await self._shutdown_unlocked()
-                return {"backend": "sonar", "restartedEngine": was_running, "clearedScopes": "all"}
+                return {
+                    "backend": "sonar",
+                    "restartedEngine": was_running,
+                    "clearedScopes": "all",
+                    "clearedJavaClasspathCaches": cleared_java,
+                }
 
             scope_id = make_scope_id(project_root)
             removed = self._scopes.pop(scope_id, None) is not None
@@ -610,7 +1006,12 @@ class SloopProcessManager:
                         "configuration/didRemoveConfigurationScope",
                         {"id": scope_id},
                     )
-            return {"backend": "sonar", "clearedScopeId": scope_id, "removed": removed}
+            return {
+                "backend": "sonar",
+                "clearedScopeId": scope_id,
+                "removed": removed,
+                "clearedJavaClasspathCaches": cleared_java,
+            }
 
     async def close(self) -> None:
         """优雅关闭 SLOOP 子进程并释放全部关联资源"""
@@ -620,25 +1021,31 @@ class SloopProcessManager:
     async def _shutdown_unlocked(self) -> None:
         self._scopes.clear()
         self._loaded_generation = None
+        self._active_log_collector = None
+        self._java_rules_loaded = 0
 
         rpc = self._rpc
         self._rpc = None
-        if rpc is not None:
-            if not rpc.is_closed:
-                with contextlib.suppress(Exception):
-                    await rpc.send_request("shutdown", None, timeout_ms=2000)
-            await rpc.close()
-
         proc = self._proc
         self._proc = None
-        await _terminate_subprocess_gracefully(proc)
-
-        if self._stderr_task is not None and not self._stderr_task.done():
-            self._stderr_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._stderr_task
-        self._stderr_task = None
-        self._win_job.close()
+        try:
+            if rpc is not None:
+                if not rpc.is_closed:
+                    with contextlib.suppress(Exception):
+                        await rpc.send_request("shutdown", None, timeout_ms=2000)
+                await rpc.close()
+            await _terminate_subprocess_gracefully(proc)
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+            raise
+        finally:
+            self._orphaned_inflight_future = None
+            if self._stderr_task is not None and not self._stderr_task.done():
+                self._stderr_task.cancel()
+            self._stderr_task = None
+            self._win_job.close()
 
 
 def _map_raw_issues(raw_issues: Any, *, include_raw: bool) -> list[SourceFinding]:

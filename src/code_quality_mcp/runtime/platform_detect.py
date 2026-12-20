@@ -18,8 +18,10 @@ from pathlib import Path
 from code_quality_mcp.errors import CodeQualityMcpError, ErrorCode
 
 SMALL_RAM_THRESHOLD_MB = 4096
+MEDIUM_RAM_THRESHOLD_MB = 16384
 SMALL_RAM_JVM_OPTS: tuple[str, ...] = ("-Xmx384m", "-XX:+UseSerialGC")
-DEFAULT_JVM_OPTS: tuple[str, ...] = ("-Xmx512m",)
+MEDIUM_RAM_JVM_OPTS: tuple[str, ...] = ("-Xmx768m",)
+LARGE_RAM_JVM_OPTS: tuple[str, ...] = ("-Xmx1024m",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +38,9 @@ class PlatformInfo:
         """根据物理内存容量返回自适应默认 JVM 堆与 GC 参数"""
         if self.total_ram_mb is not None and 0 < self.total_ram_mb <= SMALL_RAM_THRESHOLD_MB:
             return SMALL_RAM_JVM_OPTS
-        return DEFAULT_JVM_OPTS
+        if self.total_ram_mb is not None and self.total_ram_mb < MEDIUM_RAM_THRESHOLD_MB:
+            return MEDIUM_RAM_JVM_OPTS
+        return LARGE_RAM_JVM_OPTS
 
 
 def _is_macos_arm64_under_rosetta() -> bool:

@@ -159,12 +159,36 @@ def is_binary_file(file_path: Path, sample_size: int = 4096) -> bool:
     return b"\x00" in chunk
 
 
+_JVM_TEST_SOURCE_ROOT_NAMES: frozenset[str] = frozenset(
+    {"test", "it", "integrationTest", "testFixtures"}
+)
+
+
+def _classify_jvm_standard_source_root(parts: list[str]) -> bool | None:
+    """按标准 Maven/Gradle 主/测试源码根判定 Java 文件归属，无标准源码根时返回 None"""
+    dir_parts = parts[:-1]
+    for idx in range(len(dir_parts) - 1):
+        if dir_parts[idx] != "src":
+            continue
+        nxt = dir_parts[idx + 1]
+        if nxt == "main":
+            return False
+        if nxt in _JVM_TEST_SOURCE_ROOT_NAMES:
+            return True
+    return None
+
+
 def is_test_file(
     file_path: Path,
     project_root: Path,
     patterns: Iterable[str] = DEFAULT_TEST_PATTERNS,
 ) -> bool:
-    """按相对路径与通用 glob 模式判断文件是否属于测试代码"""
+    """按源码根结构、相对路径与通用 glob 模式判断文件是否属于测试代码
+
+    对于 Java 文件，优先依据标准 Maven/Gradle 源码根（src/main/... 为生产代码，
+    src/test/... 为测试代码）做确定性判定，避免 src/main/java 下含 test 包名或
+    *Spec.java 等合法生产类被误判为测试代码；仅在无标准源码根时回退通用启发式。
+    """
     try:
         rel_posix = (
             resolve_clean_path(file_path).relative_to(resolve_clean_path(project_root)).as_posix()
@@ -174,6 +198,11 @@ def is_test_file(
 
     name = file_path.name
     parts = rel_posix.split("/")
+    if file_path.suffix.lower() == ".java":
+        jvm_root_verdict = _classify_jvm_standard_source_root(parts)
+        if jvm_root_verdict is not None:
+            return jvm_root_verdict
+
     if any(part in {"tests", "test"} for part in parts[:-1]):
         return True
     if name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py":

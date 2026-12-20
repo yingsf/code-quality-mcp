@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -58,6 +59,18 @@ _PROJECT_MARKERS: tuple[str, ...] = (
     "setup.py",
     "setup.cfg",
     "requirements.txt",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    ".code-quality.toml",
+)
+
+_AGGREGATOR_MARKERS: tuple[str, ...] = (
+    ".git",
+    "settings.gradle",
+    "settings.gradle.kts",
 )
 
 
@@ -109,12 +122,76 @@ def check_sensitive_path(path: Path, *, home_dir: Path | None = None) -> None:
             )
 
 
+def _strip_xml_ns(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _modules_section_covers(modules_el: ET.Element, pom_dir: Path, resolved_target: Path) -> bool:
+    for mod in modules_el:
+        if _strip_xml_ns(mod.tag) != "module":
+            continue
+        mod_text = (mod.text or "").strip()
+        if not mod_text:
+            continue
+        mod_dir = resolve_clean_path(pom_dir / mod_text)
+        if is_subpath(mod_dir, pom_dir) and is_subpath(resolved_target, mod_dir):
+            return True
+    return False
+
+
+def _maven_pom_declares_module_covering(pom_path: Path, target_dir: Path) -> bool:
+    """判断给定父 pom.xml 是否通过 <modules> 声明覆盖目标子目录"""
+    if not pom_path.is_file():
+        return False
+    try:
+        root = ET.fromstring(pom_path.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, ET.ParseError):
+        return False
+
+    pom_dir = resolve_clean_path(pom_path.parent)
+    resolved_target = resolve_clean_path(target_dir)
+    return any(
+        _modules_section_covers(child, pom_dir, resolved_target)
+        for child in root
+        if _strip_xml_ns(child.tag) == "modules"
+    )
+
+
+def _find_project_root_for_file(resolved_file: Path, effective_home: Path) -> Path:
+    current = resolved_file.parent
+    nearest: Path | None = None
+    while not _is_filesystem_root(current) and current != effective_home:
+        if any((current / marker).exists() for marker in _PROJECT_MARKERS):
+            nearest = current
+            break
+        current = current.parent
+
+    if nearest is None:
+        return resolved_file.parent
+
+    promoted = nearest
+    cursor = nearest.parent
+    while not _is_filesystem_root(cursor) and cursor != effective_home:
+        if any((cursor / marker).exists() for marker in _AGGREGATOR_MARKERS):
+            promoted = cursor
+            if (cursor / ".git").exists():
+                break
+        elif _maven_pom_declares_module_covering(cursor / "pom.xml", promoted):
+            promoted = cursor
+        cursor = cursor.parent
+
+    return promoted
+
+
 def infer_project_root_from_files(
     files: Sequence[Path | str],
     *,
     home_dir: Path | None = None,
 ) -> Path:
     """在未显式传入 project_root 时，从目标文件向上推导所属项目根目录
+
+    区分源码子模块与外层聚合根（.git、settings.gradle 或声明 <modules> 的父 pom.xml），
+    当传入同一多模块工程下多个兄弟模块文件时自动收敛至共同聚合根。
 
     Args:
         files: 非空的目标文件路径序列。
@@ -135,14 +212,7 @@ def infer_project_root_from_files(
     for item in files:
         resolved_file = resolve_clean_path(item)
         check_sensitive_path(resolved_file, home_dir=effective_home)
-        current = resolved_file.parent
-        found: Path | None = None
-        while not _is_filesystem_root(current) and current != effective_home:
-            if any((current / marker).exists() for marker in _PROJECT_MARKERS):
-                found = current
-                break
-            current = current.parent
-        inferred_roots.add(found or resolved_file.parent)
+        inferred_roots.add(_find_project_root_for_file(resolved_file, effective_home))
 
     if len(inferred_roots) == 1:
         return next(iter(inferred_roots))

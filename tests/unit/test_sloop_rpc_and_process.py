@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from pathlib import Path
 from typing import Any
@@ -253,6 +254,264 @@ async def test_process_manager_cross_file_snapshot_lru_and_self_heal(tmp_path: P
             f.write_text("v = 1\n", encoding="utf-8")
             await mgr.analyze_files([f], p_dir)
         assert len(removed_scopes) == 1
+    finally:
+        await mgr.close()
+        for sc in server_conns:
+            await sc.close()
+
+
+class _PausingDrainWriter:
+    """在 write() 之后、drain() 返回之前挂起的可控异步写入桩"""
+
+    def __init__(self) -> None:
+        self.written = bytearray()
+        self.drain_entered = asyncio.Event()
+        self.release_drain = asyncio.Event()
+
+    def write(self, data: bytes) -> None:
+        self.written.extend(data)
+
+    async def drain(self) -> None:
+        self.drain_entered.set()
+        await self.release_drain.wait()
+
+    def close(self) -> None:
+        self.release_drain.set()
+
+    async def wait_closed(self) -> None:
+        await asyncio.sleep(0)
+
+
+async def test_rpc_cancel_during_drain_still_registers_inflight_future() -> None:
+    reader = asyncio.StreamReader()
+    writer = _PausingDrainWriter()
+    conn = JsonRpcConnection(reader, writer)
+    conn.start()
+    tracked: list[asyncio.Future[Any]] = []
+    try:
+        req_task = asyncio.create_task(
+            conn.send_request(
+                "analysis/analyzeFilesAndTrack",
+                {"x": 1},
+                timeout_ms=5000,
+                on_sent_future=tracked.append,
+            )
+        )
+        await writer.drain_entered.wait()
+        assert len(writer.written) > 0
+        # 即使在 drain() 返回前即被取消，也必须在写入阶段完成跟踪登记且保留 pending 项
+        req_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await req_task
+        assert len(tracked) == 1
+        assert not tracked[0].done()
+        assert len(conn._pending) == 1
+    finally:
+        await conn.close()
+
+
+async def test_process_manager_consecutive_cancel_preserves_orphan_tracking(
+    tmp_path: Path,
+) -> None:
+    paths = resolve_app_paths(
+        runtime_dir_override=tmp_path / "rt",
+        config_dir_override=tmp_path / "cfg",
+        cache_dir_override=tmp_path / "cache",
+    )
+    cfg = AppConfig(paths=paths, analysis=AnalysisSettings(batch_size=50, max_scopes=4))
+    assets = _make_fake_assets(tmp_path)
+
+    a_started = asyncio.Event()
+    release_a = asyncio.Event()
+    server_conns: list[JsonRpcConnection] = []
+    call_idx = 0
+
+    def factory(_assets: ResolvedRuntimeAssets) -> tuple[JsonRpcConnection, _DummyProc]:
+        c2s = asyncio.StreamReader()
+        s2c = asyncio.StreamReader()
+        client_rpc = JsonRpcConnection(s2c, _MemoryWriter(c2s))
+        server_rpc = JsonRpcConnection(c2s, _MemoryWriter(s2c))
+        proc = _DummyProc()
+
+        async def on_init(_params: Any) -> dict[str, Any]:
+            return {"capabilities": {}}
+
+        async def on_analyze(_params: Any) -> dict[str, Any]:
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                a_started.set()
+                await release_a.wait()
+                # A 结束前发出延迟告警：绝不能落到后续 C 批次
+                await server_rpc.send_notification(
+                    "log",
+                    {"level": "WARN", "message": "Unresolved imports/types from A"},
+                )
+            return {"failedAnalysisFiles": [], "rawIssues": []}
+
+        async def on_shutdown(_params: Any) -> dict[str, Any]:
+            return {}
+
+        server_rpc.on_request("initialize", on_init)
+        server_rpc.on_request("analysis/analyzeFilesAndTrack", on_analyze)
+        server_rpc.on_request("shutdown", on_shutdown)
+        server_rpc.start()
+        server_conns.append(server_rpc)
+        return client_rpc, proc
+
+    mgr = SloopProcessManager(cfg, assets_override=assets, transport_factory=factory)
+    try:
+        proj = tmp_path / "cancel_chain"
+        proj.mkdir()
+        f_a = proj / "A.py"
+        f_b = proj / "B.py"
+        f_c = proj / "C.py"
+        f_a.write_text("a = 1\n", encoding="utf-8")
+        f_b.write_text("b = 1\n", encoding="utf-8")
+        f_c.write_text("c = 1\n", encoding="utf-8")
+
+        # 1. A 发出后取消 -> 挂入 _orphaned_inflight_future
+        task_a = asyncio.create_task(mgr.analyze_files_detailed([f_a], proj))
+        await a_started.wait()
+        task_a.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task_a
+        assert mgr._orphaned_inflight_future is not None
+
+        # 2. B 在排空 A 期间也被取消 -> 原有孤儿句柄必须保留而非清空
+        task_b = asyncio.create_task(mgr.analyze_files_detailed([f_b], proj))
+        await asyncio.sleep(0.05)
+        task_b.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task_b
+        assert mgr._orphaned_inflight_future is not None
+
+        # 3. 释放 A 并立即运行干净的 C -> C 必须先排空 A，0 串批告警
+        async def _release_soon() -> None:
+            await asyncio.sleep(0.05)
+            release_a.set()
+
+        rel_task = asyncio.create_task(_release_soon())
+        outcome_c = await mgr.analyze_files_detailed([f_c], proj)
+        await rel_task
+        assert outcome_c.log_summary.unresolved_types_warn_count == 0
+        assert outcome_c.log_summary.log_window_complete is True
+    finally:
+        await mgr.close()
+        for sc in server_conns:
+            await sc.close()
+
+
+async def test_process_manager_nested_java_test_patterns_sync_is_test_dto(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    paths = resolve_app_paths(
+        runtime_dir_override=tmp_path / "rt",
+        config_dir_override=tmp_path / "cfg",
+        cache_dir_override=tmp_path / "cache",
+    )
+    cfg = AppConfig(paths=paths, analysis=AnalysisSettings(batch_size=50, max_scopes=2))
+    rt_dir = tmp_path / "rt_java"
+    lib_dir = rt_dir / "sloop" / "lib"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    java_jar = rt_dir / "plugins" / "sonar-java-plugin-9.0.jar"
+    java_jar.parent.mkdir(parents=True, exist_ok=True)
+    java_jar.write_bytes(b"jar")
+    assets = ResolvedRuntimeAssets(
+        runtime_dir=rt_dir,
+        java_bin=Path("/usr/bin/java"),
+        java_major=21,
+        java_version_raw="21.0.2",
+        sloop_lib_dir=lib_dir,
+        sloop_version="12.4.0",
+        plugins=(
+            PluginJarMetadata(
+                plugin_key="java",
+                version="9.0.0",
+                name="Java",
+                jar_path=java_jar,
+                sha256="def",
+            ),
+        ),
+        manifest_generation="gen-java",
+        manifest_mtime_ns=1,
+    )
+
+    captured_dtos: dict[str, dict[str, Any]] = {}
+    server_conns: list[JsonRpcConnection] = []
+    bg_tasks: set[asyncio.Task[None]] = set()
+
+    def factory(_assets: ResolvedRuntimeAssets) -> tuple[JsonRpcConnection, _DummyProc]:
+        c2s = asyncio.StreamReader()
+        s2c = asyncio.StreamReader()
+        client_rpc = JsonRpcConnection(s2c, _MemoryWriter(c2s))
+        server_rpc = JsonRpcConnection(c2s, _MemoryWriter(s2c))
+        proc = _DummyProc()
+
+        async def on_init(_params: Any) -> dict[str, Any]:
+            return {"capabilities": {}}
+
+        def on_add_scopes(params: Any) -> None:
+            scope_id = params["addedScopes"][0]["id"]
+
+            async def _fetch_list() -> None:
+                resp = await server_rpc.send_request("listFiles", {"configScopeId": scope_id})
+                for item in resp.get("files", []):
+                    captured_dtos[item["uri"]] = item
+
+            t = asyncio.create_task(_fetch_list())
+            bg_tasks.add(t)
+            t.add_done_callback(bg_tasks.discard)
+
+        def on_fs_update(params: Any) -> None:
+            for item in params.get("addedFiles", []) + params.get("changedFiles", []):
+                captured_dtos[item["uri"]] = item
+
+        async def on_analyze(_params: Any) -> dict[str, Any]:
+            return {"failedAnalysisFiles": [], "rawIssues": []}
+
+        async def on_shutdown(_params: Any) -> dict[str, Any]:
+            return {}
+
+        server_rpc.on_request("initialize", on_init)
+        server_rpc.on_request("analysis/analyzeFilesAndTrack", on_analyze)
+        server_rpc.on_request("shutdown", on_shutdown)
+        server_rpc.on_notification("configuration/didAddConfigurationScopes", on_add_scopes)
+        server_rpc.on_notification("file/didUpdateFileSystem", on_fs_update)
+        server_rpc.start()
+        server_conns.append(server_rpc)
+        return client_rpc, proc
+
+    repo = tmp_path / "outer_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    inner = repo / "svc"
+    inner.mkdir()
+    (inner / "pom.xml").write_text(
+        '<project xmlns="http://maven.apache.org/POM/4.0.0">'
+        "<groupId>com.acme</groupId><artifactId>svc</artifactId><version>1.0</version></project>",
+        encoding="utf-8",
+    )
+    (inner / ".code-quality.toml").write_text(
+        '[project]\ntest_patterns = ["integration/**"]\n', encoding="utf-8"
+    )
+    prod_java = inner / "src" / "main" / "java" / "pkg" / "Check.java"
+    prod_java.parent.mkdir(parents=True)
+    prod_java.write_text("package pkg;\npublic class Check {}\n", encoding="utf-8")
+    integ_java = inner / "integration" / "pkg" / "Check.java"
+    integ_java.parent.mkdir(parents=True)
+    integ_java.write_text("package pkg;\npublic class Check {}\n", encoding="utf-8")
+
+    mgr = SloopProcessManager(cfg, assets_override=assets, transport_factory=factory)
+    try:
+        outcome = await mgr.analyze_files_detailed([prod_java, integ_java], repo)
+        assert outcome.java_context is not None
+        assert outcome.java_context.is_test_target(prod_java) is False
+        assert outcome.java_context.is_test_target(integ_java) is True
+        assert captured_dtos[to_file_uri(prod_java)]["isTest"] is False
+        assert captured_dtos[to_file_uri(integ_java)]["isTest"] is True
     finally:
         await mgr.close()
         for sc in server_conns:

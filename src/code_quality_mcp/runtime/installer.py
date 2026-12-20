@@ -31,7 +31,11 @@ from code_quality_mcp.runtime.assets import (
 from code_quality_mcp.runtime.platform_detect import PlatformInfo, detect_platform
 
 LOCK_FILE_PATH = Path(__file__).resolve().parent / "runtime-lock.json"
-WANTED_PLUGIN_PREFIXES: tuple[str, ...] = ("sonar-python-plugin-", "sonar-text-plugin-")
+WANTED_PLUGIN_PREFIXES: tuple[str, ...] = (
+    "sonar-python-plugin-",
+    "sonar-text-plugin-",
+    "sonar-java-plugin-",
+)
 BACKUP_DIR_NAME = ".backup"
 
 
@@ -269,7 +273,8 @@ def _populate_from_local_tree(source_root: Path, staging_runtime: Path) -> None:
     if copied_count == 0:
         raise CodeQualityMcpError(
             ErrorCode.RUNTIME_PLUGIN_NOT_FOUND,
-            f"在导入源中未找到 sonar-python-plugin 或 sonar-text-plugin: {source_root}",
+            "在导入源中未找到 sonar-python-plugin、sonar-java-plugin 或 sonar-text-plugin: "
+            f"{source_root}",
         )
 
 

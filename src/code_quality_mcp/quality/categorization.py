@@ -77,10 +77,56 @@ _EXACT_RULE_CATEGORY: dict[str, str] = {
     "docstring:D005": "documentation",
     "docstring:D006": "documentation",
     "docstring:D007": "configuration",
+    "javadoc:J001": "documentation",
+    "javadoc:J002": "documentation",
+    "javadoc:J003": "documentation",
+    "javadoc:J004": "documentation",
+    "javadoc:J005": "documentation",
+    "javadoc:J006": "documentation",
+    "javadoc:J007": "configuration",
+    "java:S6809": "bug",
+    "java:S2229": "bug",
+    "java:S1764": "bug",
+    "java:S2095": "resource",
+    "java:S3776": "complexity",
+    "java:S107": "complexity",
+    "java:S1192": "duplication",
+    "java:S2139": "error_handling",
+    "java:S108": "error_handling",
+    "java:S112": "error_handling",
+    "java:S1130": "error_handling",
+    "java:S1128": "unused_code",
+    "java:S1068": "unused_code",
+    "java:S1144": "unused_code",
+    "java:S2629": "performance",
+    "java:S5778": "test_quality",
+    "java:S6539": "design",
+    "java:S1168": "design",
+    "java:S1075": "configuration",
+    "java:S1135": "documentation",
+    "java:S2068": "security",
+    "java:S4426": "security",
+    "java:S4830": "security",
+    "java:S5332": "security",
 }
 
 _MESSAGE_KEYWORD_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("secret", "password", "token", "credential", "vulnerability", "inject"), "security"),
+    (
+        (
+            "secret",
+            "password",
+            "token",
+            "credential",
+            "vulnerability",
+            "sql inject",
+            "command inject",
+            "code inject",
+            "ldap inject",
+            "xpath inject",
+            "os command",
+        ),
+        "security",
+    ),
     (("cognitive complexity", "cyclomatic", "too many", "nested"), "complexity"),
     (("async", "await", "coroutine", "deadlock", "race", "lock", "cancel"), "concurrency"),
     (("exception", "except", "raise", "bare except"), "error_handling"),
@@ -120,7 +166,7 @@ def categorize_finding(
     lower_rule = rule_id.lower()
     if lower_rule.startswith(("secrets:", "text:")):
         return "security"
-    if lower_rule.startswith("docstring:"):
+    if lower_rule.startswith(("docstring:", "javadoc:")):
         return "documentation"
     if impacts and "SECURITY" in impacts:
         return "security"

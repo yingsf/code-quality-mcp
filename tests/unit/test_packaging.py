@@ -15,6 +15,15 @@ PKG_SRC_ROOT = REPO_ROOT / "src" / "code_quality_mcp"
 REQUIRED_WHEEL_ENTRIES: tuple[str, ...] = (
     "code_quality_mcp/__init__.py",
     "code_quality_mcp/cli.py",
+    "code_quality_mcp/core/capabilities.py",
+    "code_quality_mcp/core/java_project.py",
+    "code_quality_mcp/backends/javadoc_spec/__init__.py",
+    "code_quality_mcp/backends/javadoc_spec/parser.py",
+    "code_quality_mcp/backends/javadoc_spec/rules.py",
+    "code_quality_mcp/backends/javadoc_spec/backend.py",
+    "code_quality_mcp/preflight/graph_utils.py",
+    "code_quality_mcp/preflight/python_analyzer.py",
+    "code_quality_mcp/preflight/java_analyzer.py",
     "code_quality_mcp/runtime/__init__.py",
     "code_quality_mcp/runtime/assets.py",
     "code_quality_mcp/runtime/installer.py",
@@ -25,6 +34,8 @@ REQUIRED_WHEEL_ENTRIES: tuple[str, ...] = (
     "code_quality_mcp/resources/skill_bundle/ops-lifecycle.md",
     "code_quality_mcp/resources/standards/python-arch-review.md",
     "code_quality_mcp/resources/standards/python-docstring-spec.md",
+    "code_quality_mcp/resources/standards/java-arch-review.md",
+    "code_quality_mcp/resources/standards/java-javadoc-spec.md",
 )
 
 

@@ -33,7 +33,10 @@ class _StubMixedBackend(AnalysisBackend):
         project_root: Path,
         *,
         include_raw: bool = False,
+        scope_truncated: bool = False,
+        omitted_file_count: int = 0,
     ) -> BackendExecutionReport:
+        _ = (project_root, include_raw, scope_truncated, omitted_file_count)
         f_str = str(file_paths[0])
         return BackendExecutionReport(
             backend="sonar",
@@ -192,6 +195,8 @@ def test_four_clients_lossless_install_zcode_schema_and_purge(tmp_path: Path) ->
         assert info.skill_installed is True
         assert (info.skill_dir / "references" / "python-arch-review.md").is_file()
         assert (info.skill_dir / "references" / "python-docstring-spec.md").is_file()
+        assert (info.skill_dir / "references" / "java-arch-review.md").is_file()
+        assert (info.skill_dir / "references" / "java-javadoc-spec.md").is_file()
         assert (info.skill_dir / "references" / "ops-lifecycle.md").is_file(), client_name
 
     # 校验一键无痕清盘卸载（保留用户原有的其他 MCP 配置）

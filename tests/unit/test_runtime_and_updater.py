@@ -20,12 +20,17 @@ from code_quality_mcp.runtime.updater import rollback_runtime, update_runtime
 
 
 def test_platform_detection_covers_all_supported_architectures() -> None:
-    # 1. macOS Apple Silicon 原生与 Rosetta 穿透
+    # 1. macOS Apple Silicon 原生与 Rosetta 穿透（>=16GB 默认 -Xmx1024m）
     m_native = detect_platform(
         sys_platform_override="darwin", machine_override="arm64", ram_mb_override=32768
     )
     assert m_native.platform_key == "darwin-arm64"
-    assert m_native.adaptive_jvm_opts() == ("-Xmx512m",)
+    assert m_native.adaptive_jvm_opts() == ("-Xmx1024m",)
+
+    m_mid_ram = detect_platform(
+        sys_platform_override="darwin", machine_override="arm64", ram_mb_override=8192
+    )
+    assert m_mid_ram.adaptive_jvm_opts() == ("-Xmx768m",)
 
     m_rosetta = detect_platform(
         sys_platform_override="darwin",
@@ -118,6 +123,9 @@ async def test_canary_smoke_failure_leaves_runtime_untouched_and_success_support
         rt_dir / "plugins" / "sonar-python-plugin-5.32.0.jar", plugin_key="python", version="5.32.0"
     )
     create_fake_plugin_jar(
+        rt_dir / "plugins" / "sonar-java-plugin-9.0.0.jar", plugin_key="java", version="9.0.0"
+    )
+    create_fake_plugin_jar(
         rt_dir / "plugins" / "sonar-text-plugin-2.55.0.jar", plugin_key="text", version="2.55.0"
     )
 
@@ -146,7 +154,11 @@ async def test_canary_smoke_failure_leaves_runtime_untouched_and_success_support
         dest.write_bytes(remote_jar.read_bytes())
 
     def fake_latest(_base: str, _grp: str, art: str) -> str:
-        return "5.34.0" if "python" in art else "2.55.0"
+        if "python" in art:
+            return "5.34.0"
+        if "java" in art:
+            return "9.0.0"
+        return "2.55.0"
 
     async def failing_smoke(_cand: ResolvedRuntimeAssets) -> dict[str, Any]:
         raise RuntimeError("Incompatible Plugin API")

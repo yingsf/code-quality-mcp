@@ -16,6 +16,8 @@ from typing import Any
 
 from code_quality_mcp.errors import CodeQualityMcpError, ErrorCode
 
+_NOTIFICATION_ERR_LOG = "处理 SLOOP 通知 '%s' 忽略异常: %s"
+
 logger = logging.getLogger(__name__)
 
 RequestHandler = Callable[[Any], Awaitable[Any] | Any]
@@ -151,7 +153,12 @@ class JsonRpcConnection:
         if self._reader_task is None:
             self._reader_task = asyncio.create_task(self._read_loop())
 
-    async def _send_raw(self, payload: dict[str, Any]) -> None:
+    async def _send_raw(
+        self,
+        payload: dict[str, Any],
+        *,
+        on_written: Callable[[], None] | None = None,
+    ) -> None:
         if self._closed:
             raise CodeQualityMcpError(
                 ErrorCode.SLOOP_CRASHED,
@@ -161,6 +168,8 @@ class JsonRpcConnection:
         async with self._write_lock:
             try:
                 self._writer.write(frame)
+                if on_written is not None:
+                    on_written()
                 await self._writer.drain()
             except OSError as exc:
                 self._closed = True
@@ -175,13 +184,19 @@ class JsonRpcConnection:
         params: Any = None,
         *,
         timeout_ms: int = 60000,
+        on_sent_future: Callable[[asyncio.Future[Any]], None] | None = None,
     ) -> Any:
         """发送客户端请求并等待对应 id 的同步响应
+
+        使用 asyncio.shield 保护底层响应 Future：一旦请求帧进入不可撤回的写入阶段，
+        立即通过 on_sent_future 建立跟踪关系；即使调用方在 drain 或等待响应期间超时/被取消，
+        底层 Future 仍保留在 pending 表中直至真实响应抵达或连接关闭，供上层做远端隔离。
 
         Args:
             method: RPC 方法名。
             params: 请求参数字典或对象。
             timeout_ms: 超时毫秒数。
+            on_sent_future: 可选回调，在请求帧写入管道后立即接收底层跟踪 Future。
 
         Returns:
             服务端返回的 result 字段内容。
@@ -194,22 +209,51 @@ class JsonRpcConnection:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         self._pending[req_id] = fut
+        fut.add_done_callback(lambda _f: self._pending.pop(req_id, None))
 
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             payload["params"] = params
 
+        written = False
+
+        def _mark_written() -> None:
+            nonlocal written
+            written = True
+            if on_sent_future is not None:
+                on_sent_future(fut)
+
         try:
-            await self._send_raw(payload)
-            return await asyncio.wait_for(fut, timeout=max(0.1, timeout_ms / 1000.0))
+            await self._send_raw(payload, on_written=_mark_written)
+        except asyncio.CancelledError:
+            if written:
+                fut.add_done_callback(_consume_orphaned_future_exception)
+            else:
+                self._pending.pop(req_id, None)
+            raise
+        except Exception:
+            if written:
+                fut.add_done_callback(_consume_orphaned_future_exception)
+            else:
+                self._pending.pop(req_id, None)
+            raise
+
+        try:
+            return await asyncio.wait_for(
+                asyncio.shield(fut),
+                timeout=max(0.1, timeout_ms / 1000.0),
+            )
         except TimeoutError as exc:
+            # 防止被孤立的 Future 在后续完成时因异常未被读取而输出警告
+            fut.add_done_callback(_consume_orphaned_future_exception)
             raise CodeQualityMcpError(
                 ErrorCode.SLOOP_RPC_TIMEOUT,
                 f"SLOOP RPC 请求超时 ({timeout_ms}ms): {method}",
                 details={"method": method, "timeoutMs": timeout_ms},
             ) from exc
-        finally:
-            self._pending.pop(req_id, None)
+        except asyncio.CancelledError:
+            fut.add_done_callback(_consume_orphaned_future_exception)
+            raise
 
     async def send_notification(self, method: str, params: Any = None) -> None:
         """发送无需等待回包的单向 JSON-RPC 通知"""
@@ -246,6 +290,26 @@ class JsonRpcConnection:
                     fut.set_exception(err)
             self._pending.clear()
 
+    def _spawn_callback_task(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._callback_tasks.add(task)
+        task.add_done_callback(self._callback_tasks.discard)
+
+    def _dispatch_notification(self, method_name: str, params: Any) -> None:
+        handler = self._notification_handlers.get(method_name)
+        if handler is None:
+            return
+        # 同步通知处理器直接在读循环内按管道 FIFO 保序执行，避免 log 通知滞后于 response
+        if not inspect.iscoroutinefunction(handler):
+            try:
+                maybe_coro = handler(params)
+                if inspect.isawaitable(maybe_coro):
+                    self._spawn_callback_task(self._await_notification(method_name, maybe_coro))
+            except Exception as exc:
+                logger.debug(_NOTIFICATION_ERR_LOG, method_name, exc)
+            return
+        self._spawn_callback_task(self._handle_server_notification(method_name, params))
+
     def _dispatch_incoming(self, msg: dict[str, Any]) -> None:
         has_id = "id" in msg and msg["id"] is not None
         has_method = isinstance(msg.get("method"), str)
@@ -253,21 +317,13 @@ class JsonRpcConnection:
         if has_id and not has_method:
             self._handle_response(msg)
             return
-
         if has_id and has_method:
-            task = asyncio.create_task(
+            self._spawn_callback_task(
                 self._handle_server_request(msg["id"], str(msg["method"]), msg.get("params"))
             )
-            self._callback_tasks.add(task)
-            task.add_done_callback(self._callback_tasks.discard)
             return
-
         if has_method:
-            task = asyncio.create_task(
-                self._handle_server_notification(str(msg["method"]), msg.get("params"))
-            )
-            self._callback_tasks.add(task)
-            task.add_done_callback(self._callback_tasks.discard)
+            self._dispatch_notification(str(msg["method"]), msg.get("params"))
 
     def _handle_response(self, msg: dict[str, Any]) -> None:
         req_id = msg["id"]
@@ -324,6 +380,12 @@ class JsonRpcConnection:
                 }
             )
 
+    async def _await_notification(self, method: str, awaitable: Any) -> None:
+        try:
+            await awaitable
+        except Exception as exc:
+            logger.debug(_NOTIFICATION_ERR_LOG, method, exc)
+
     async def _handle_server_notification(self, method: str, params: Any) -> None:
         handler = self._notification_handlers.get(method)
         if handler is None:
@@ -333,7 +395,7 @@ class JsonRpcConnection:
             if inspect.isawaitable(maybe_coro):
                 await maybe_coro
         except Exception as exc:
-            logger.debug("处理 SLOOP 通知 '%s' 忽略异常: %s", method, exc)
+            logger.debug(_NOTIFICATION_ERR_LOG, method, exc)
 
     async def _safe_reply(self, payload: dict[str, Any]) -> None:
         if self._closed:
@@ -354,3 +416,9 @@ class JsonRpcConnection:
             self._writer.close()
             if hasattr(self._writer, "wait_closed"):
                 await self._writer.wait_closed()
+
+
+def _consume_orphaned_future_exception(fut: asyncio.Future[Any]) -> None:
+    if not fut.cancelled():
+        with contextlib.suppress(Exception):
+            fut.exception()

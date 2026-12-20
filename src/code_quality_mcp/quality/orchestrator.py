@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from code_quality_mcp.backends.base import AnalysisBackend
-from code_quality_mcp.core.path_utils import is_file_supported
+from code_quality_mcp.core.path_utils import from_file_uri, is_file_supported
 from code_quality_mcp.errors import CodeQualityMcpError, ErrorCode
 from code_quality_mcp.quality.deduplication import deduplicate_findings
 from code_quality_mcp.quality.models import (
@@ -96,6 +96,8 @@ class QualityOrchestrator:
         errors_only: bool = False,
         max_findings: int = 100,
         include_raw: bool = False,
+        scope_truncated: bool = False,
+        omitted_file_count: int = 0,
     ) -> QualityAnalysisResult:
         """并行调度各适用后端分析指定文件并聚合最终报告
 
@@ -107,6 +109,8 @@ class QualityOrchestrator:
             errors_only: 为 True 时仅保留 CRITICAL 与 BLOCKER 级别问题。
             max_findings: 返回明细列表的最大条数上限，默认为 100。
             include_raw: 是否保留底层引擎原始字典。
+            scope_truncated: 上游候选文件集合是否发生截断。
+            omitted_file_count: 因截断被遗漏的目标文件数量。
 
         Returns:
             包含去重后 Top-N 明细、全量统计摘要与各后端执行状态的统一结果。
@@ -114,7 +118,12 @@ class QualityOrchestrator:
         selected = self.resolve_backends(backend_mode)
         if not file_paths:
             empty_summary = _build_summary(
-                0, [], max_findings=max_findings, project_root=project_root
+                0,
+                [],
+                max_findings=max_findings,
+                project_root=project_root,
+                selected_file_count=0,
+                skipped_file_count=0,
             )
             return QualityAnalysisResult(
                 status="ok",
@@ -124,20 +133,25 @@ class QualityOrchestrator:
                 backends=(),
             )
 
+        scheduled_matching: list[list[Path]] = []
         tasks: list[asyncio.Task[BackendExecutionReport]] = []
         for backend in selected:
-            matching = [
-                p
-                for p in file_paths
-                if is_file_supported(
-                    p, backend.supported_extensions(), backend.supported_filenames()
-                )
-            ]
+            # 单次请求内每个后端只查询一次扩展名与特殊文件名，避免重复探测运行时资产
+            exts = backend.supported_extensions()
+            names = backend.supported_filenames()
+            matching = [p for p in file_paths if is_file_supported(p, exts, names)]
             if not matching:
                 continue
+            scheduled_matching.append(matching)
             tasks.append(
                 asyncio.create_task(
-                    backend.analyze_files(matching, project_root, include_raw=include_raw)
+                    backend.analyze_files(
+                        matching,
+                        project_root,
+                        include_raw=include_raw,
+                        scope_truncated=scope_truncated,
+                        omitted_file_count=omitted_file_count,
+                    )
                 )
             )
 
@@ -156,19 +170,21 @@ class QualityOrchestrator:
         ]
 
         effective_limit = max(1, max_findings)
+        selected_count, total_analyzed, failed_count, skipped_count = _compute_file_coverage_counts(
+            file_paths, scheduled_matching, reports
+        )
         summary = _build_summary(
-            len(file_paths),
+            total_analyzed,
             filtered,
             max_findings=effective_limit,
             project_root=project_root,
+            selected_file_count=selected_count,
+            failed_file_count=failed_count,
+            skipped_file_count=skipped_count,
         )
         sliced = tuple(filtered[:effective_limit])
 
-        overall_status = "ok"
-        if reports and all(r.status == "error" for r in reports):
-            overall_status = "error"
-        elif any(r.status != "ok" for r in reports):
-            overall_status = "partial_success"
+        overall_status = _compute_overall_status(reports)
 
         return QualityAnalysisResult(
             status=overall_status,
@@ -224,12 +240,70 @@ class QualityOrchestrator:
             await backend.close()
 
 
+def _compute_overall_status(reports: tuple[BackendExecutionReport, ...]) -> str:
+    if not reports:
+        return "ok"
+    if all(r.status == "error" for r in reports):
+        return "error"
+    if all(r.status == "capability_missing" for r in reports):
+        return "capability_missing"
+    if any(r.status != "ok" for r in reports):
+        return "partial_success"
+    return "ok"
+
+
+def _normalize_reported_path(raw: str) -> str:
+    if raw.startswith("file://"):
+        try:
+            return from_file_uri(raw).as_posix()
+        except ValueError:
+            return raw
+    return Path(raw).as_posix()
+
+
+def _compute_file_coverage_counts(
+    file_paths: Sequence[Path],
+    scheduled_matching: Sequence[list[Path]],
+    reports: tuple[BackendExecutionReport, ...],
+) -> tuple[int, int, int, int]:
+    """按各后端实际成功覆盖与失败文件并集计算选择数、成功分析数、失败数与跳过数"""
+    selected_unique = {p.as_posix() for p in file_paths}
+    covered_files: set[str] = set()
+    failed_files: set[str] = set()
+    fallback_max = 0
+    for matching_paths, rep in zip(scheduled_matching, reports, strict=True):
+        if rep.analyzed_files:
+            covered_files.update(rep.analyzed_files)
+        elif (
+            rep.analyzed_file_count > 0
+            and not rep.failed_files
+            and rep.analyzed_file_count == len(matching_paths)
+        ):
+            covered_files.update(p.as_posix() for p in matching_paths)
+        elif rep.analyzed_file_count > 0:
+            fallback_max = max(fallback_max, rep.analyzed_file_count)
+        for failed_raw in rep.failed_files:
+            norm = _normalize_reported_path(failed_raw)
+            if norm in selected_unique:
+                failed_files.add(norm)
+
+    selected_count = len(selected_unique)
+    analyzed_count = min(selected_count, max(len(covered_files), fallback_max))
+    failed_only = failed_files - covered_files
+    failed_count = min(max(0, selected_count - analyzed_count), len(failed_only))
+    skipped_count = max(0, selected_count - analyzed_count - failed_count)
+    return selected_count, analyzed_count, failed_count, skipped_count
+
+
 def _build_summary(
     analyzed_files_count: int,
     findings: list[UnifiedFinding],
     *,
     max_findings: int,
     project_root: Path,
+    selected_file_count: int = 0,
+    failed_file_count: int = 0,
+    skipped_file_count: int = 0,
 ) -> AnalysisSummary:
     sev_counter: Counter[str] = Counter()
     cat_counter: Counter[str] = Counter()
@@ -259,6 +333,9 @@ def _build_summary(
     returned = min(total, max_findings)
     return AnalysisSummary(
         total_files_analyzed=analyzed_files_count,
+        selected_file_count=selected_file_count,
+        failed_file_count=failed_file_count,
+        skipped_file_count=skipped_file_count,
         total_findings=total,
         returned_findings=returned,
         truncated=total > max_findings,

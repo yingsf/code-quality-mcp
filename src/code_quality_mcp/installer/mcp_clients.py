@@ -25,6 +25,8 @@ from code_quality_mcp.errors import CodeQualityMcpError, ErrorCode
 from code_quality_mcp.resources.standards import (
     ARCH_REVIEW_FILENAME,
     DOCSTRING_SPEC_FILENAME,
+    JAVA_ARCH_REVIEW_FILENAME,
+    JAVA_JAVADOC_SPEC_FILENAME,
     SKILL_BUNDLE_DIR,
     STANDARDS_DIR,
 )
@@ -166,6 +168,8 @@ def _bundle_files() -> dict[Path, Path]:
         refs / "ops-lifecycle.md": SKILL_BUNDLE_DIR / "ops-lifecycle.md",
         refs / ARCH_REVIEW_FILENAME: STANDARDS_DIR / ARCH_REVIEW_FILENAME,
         refs / DOCSTRING_SPEC_FILENAME: STANDARDS_DIR / DOCSTRING_SPEC_FILENAME,
+        refs / JAVA_ARCH_REVIEW_FILENAME: STANDARDS_DIR / JAVA_ARCH_REVIEW_FILENAME,
+        refs / JAVA_JAVADOC_SPEC_FILENAME: STANDARDS_DIR / JAVA_JAVADOC_SPEC_FILENAME,
     }
 
 

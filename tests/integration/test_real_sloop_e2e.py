@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from code_quality_mcp.backends.docstring_spec.backend import DocstringSpecBackend
+from code_quality_mcp.backends.javadoc_spec.backend import JavadocSpecBackend
 from code_quality_mcp.backends.sonar_sloop.backend import SonarSloopBackend
 from code_quality_mcp.backends.sonar_sloop.process import SloopProcessManager
 from code_quality_mcp.config import AnalysisSettings, AppConfig, load_app_config, resolve_app_paths
@@ -53,12 +56,14 @@ async def test_real_sloop_dual_backends_nosonar_cross_file_and_home_cleanliness(
     mgr = SloopProcessManager(cfg)
     sonar_b = SonarSloopBackend(mgr, cfg)
     doc_b = DocstringSpecBackend(cfg.rules)
-    orch = QualityOrchestrator([sonar_b, doc_b])
+    jdoc_b = JavadocSpecBackend(cfg.rules)
+    orch = QualityOrchestrator([sonar_b, doc_b, jdoc_b])
     container = RuntimeContainer(
         config=cfg,
         sloop_manager=mgr,
         sonar_backend=sonar_b,
         docstring_backend=doc_b,
+        javadoc_backend=jdoc_b,
         orchestrator=orch,
     )
 
@@ -223,3 +228,177 @@ async def test_mcp_stdio_end_to_end_zero_stdout_pollution(tmp_path: Path) -> Non
             {"file_paths": [str(sample)], "project_root": str(tmp_path)},
         )
         assert not an_call.is_error
+
+
+def _java_plugin_ready() -> bool:
+    cfg = load_app_config()
+    try:
+        assets = resolve_runtime_assets(
+            cfg.effective_runtime_dir, explicit_java=cfg.effective_java_bin
+        )
+        return any(p.plugin_key == "java" for p in assets.plugins)
+    except CodeQualityMcpError:
+        return False
+
+
+@pytest.mark.skipif(
+    not _java_plugin_ready(), reason="本机尚未安装含 sonar-java-plugin 的三插件 runtime"
+)
+async def test_real_sloop_java_analysis_javadoc_and_cancelled_batch_log_isolation(
+    tmp_path: Path,
+) -> None:
+    default_cfg = load_app_config()
+    isolated_paths = resolve_app_paths(
+        runtime_dir_override=default_cfg.effective_runtime_dir,
+        config_dir_override=tmp_path / "cfg",
+        cache_dir_override=tmp_path / "cache",
+    )
+    cfg = AppConfig(paths=isolated_paths, analysis=AnalysisSettings(batch_size=50))
+    mgr = SloopProcessManager(cfg)
+    sonar_b = SonarSloopBackend(mgr, cfg)
+    doc_b = DocstringSpecBackend(cfg.rules)
+    jdoc_b = JavadocSpecBackend(cfg.rules)
+    orch = QualityOrchestrator([sonar_b, doc_b, jdoc_b])
+    container = RuntimeContainer(
+        config=cfg,
+        sloop_manager=mgr,
+        sonar_backend=sonar_b,
+        docstring_backend=doc_b,
+        javadoc_backend=jdoc_b,
+        orchestrator=orch,
+    )
+
+    try:
+        # 1. 验证 Java Sonar + Secrets + Javadoc + explain_rule
+        proj = tmp_path / "java_e2e"
+        src_dir = proj / "src" / "main" / "java" / "com" / "acme"
+        src_dir.mkdir(parents=True)
+        (proj / "pom.xml").write_text(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId>"
+            "<artifactId>e2e</artifactId><version>1.0</version></project>",
+            encoding="utf-8",
+        )
+        sample_java = src_dir / "Sample.java"
+        sample_java.write_text(
+            "package com.acme;\n"
+            "/** 缺少句号 */\n"
+            "public class Sample {\n"
+            "    public int check(int x) {\n"
+            "        if (x == x) { return 1; }\n"
+            "        return 0;\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = await execute_analyze_files(
+            [str(sample_java)], project_root=str(proj), container=container
+        )
+        assert res["status"] == "ok"
+        rules = {f["ruleId"] for f in res["findings"]}
+        assert "java:S1764" in rules
+        assert "javadoc:J001" in rules
+        sonar_rep = next(b for b in res["backends"] if b["backend"] == "sonar")
+        jctx = sonar_rep["metadata"]["javaContext"]
+        assert jctx["analysisMode"] == "degraded_syntax_and_jdk"
+        assert jctx["trusted"] is False
+
+        java_doc = await execute_explain_rule("java:S1764", container=container)
+        assert java_doc["status"] == "ok"
+        jdoc_rule = await execute_explain_rule("javadoc:J001", container=container)
+        assert jdoc_rule["status"] == "ok"
+
+        # 2. 真实取消与连续取消串批隔离验证（事件同步，禁止依赖脆弱 sleep）：
+        #    A 发出后取消 -> B 在排空 A 期间被再次取消 -> C 分析干净项目，必须 0 串批
+        proj_a = tmp_path / "cancel_a"
+        a_dir = proj_a / "src" / "main" / "java" / "com" / "acme"
+        a_dir.mkdir(parents=True)
+        a_files: list[Path] = []
+        for idx in range(40):
+            jf = a_dir / f"Unresolved{idx}.java"
+            jf.write_text(
+                f"package com.acme;\n"
+                f"import com.nonexistent.MissingType{idx};\n"
+                f"public class Unresolved{idx} {{ MissingType{idx} field; }}\n",
+                encoding="utf-8",
+            )
+            a_files.append(jf)
+
+        proj_b = tmp_path / "clean_b"
+        b_dir = proj_b / "src" / "main" / "java" / "com" / "acme"
+        b_dir.mkdir(parents=True)
+        b_file = b_dir / "CleanB.java"
+        b_file.write_text(
+            "package com.acme;\n"
+            "/** 干净类 B。 */\n"
+            "public class CleanB { public int ok(int v) { return v + 1; } }\n",
+            encoding="utf-8",
+        )
+
+        proj_c = tmp_path / "clean_c"
+        c_dir = proj_c / "src" / "main" / "java" / "com" / "acme"
+        c_dir.mkdir(parents=True)
+        c_file = c_dir / "CleanC.java"
+        c_file.write_text(
+            "package com.acme;\n"
+            "/** 干净类 C。 */\n"
+            "public class CleanC { public int ok(int v) { return v + 2; } }\n",
+            encoding="utf-8",
+        )
+
+        # 使用显式发送事件同步 A 的取消点，并在排空进入后连续取消 B（重复 3 轮验证 3/3 零串批）
+        orig_drain = mgr._drain_or_recycle_orphaned_unlocked
+        for _round in range(3):
+            assert mgr._rpc is not None
+            orig_send = mgr._rpc.send_request
+            a_sent_evt = asyncio.Event()
+            b_drain_entered = asyncio.Event()
+
+            async def _watched_send(
+                method: str,
+                *args: Any,
+                _orig: Any = orig_send,
+                _sent: asyncio.Event = a_sent_evt,
+                **kwargs: Any,
+            ) -> Any:
+                if method == "analysis/analyzeFilesAndTrack":
+                    orig_cb = kwargs.get("on_sent_future")
+
+                    def _cb(fut: asyncio.Future[Any]) -> None:
+                        if orig_cb is not None:
+                            orig_cb(fut)
+                        _sent.set()
+
+                    kwargs["on_sent_future"] = _cb
+                return await _orig(method, *args, **kwargs)
+
+            async def _watched_drain(_entered: asyncio.Event = b_drain_entered) -> None:
+                if mgr._orphaned_inflight_future is not None:
+                    _entered.set()
+                await orig_drain()
+
+            mgr._rpc.send_request = _watched_send  # type: ignore[method-assign]
+            mgr._drain_or_recycle_orphaned_unlocked = _watched_drain  # type: ignore[method-assign]
+            try:
+                task_a = asyncio.create_task(mgr.analyze_files_detailed(a_files, proj_a))
+                await asyncio.wait_for(a_sent_evt.wait(), timeout=15.0)
+                task_a.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task_a
+
+                # B 进入排空后立刻取消，触发连续取消路径
+                task_b = asyncio.create_task(mgr.analyze_files_detailed([b_file], proj_b))
+                await asyncio.wait_for(b_drain_entered.wait(), timeout=10.0)
+                task_b.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task_b
+            finally:
+                if mgr._rpc is not None:
+                    mgr._rpc.send_request = orig_send  # type: ignore[method-assign]
+                mgr._drain_or_recycle_orphaned_unlocked = orig_drain  # type: ignore[method-assign]
+
+            outcome_c = await mgr.analyze_files_detailed([c_file], proj_c)
+            assert outcome_c.batch_errors == []
+            assert outcome_c.log_summary.unresolved_types_warn_count == 0
+            assert outcome_c.log_summary.log_window_complete is True
+    finally:
+        await container.close()

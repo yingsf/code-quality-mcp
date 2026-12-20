@@ -37,6 +37,8 @@ class AnalysisBackend(ABC):
         project_root: Path,
         *,
         include_raw: bool = False,
+        scope_truncated: bool = False,
+        omitted_file_count: int = 0,
     ) -> BackendExecutionReport:
         """分析指定文件集合并返回原始检出结果与后端执行状态
 
@@ -44,6 +46,8 @@ class AnalysisBackend(ABC):
             file_paths: 已校验位于 project_root 内的绝对文件路径序列。
             project_root: 规范化后的所属项目根目录。
             include_raw: 是否在返回项中保留底层引擎的完整原始字典。
+            scope_truncated: 上游候选文件集合是否发生截断。
+            omitted_file_count: 因截断被遗漏的目标文件数量。
 
         Returns:
             包含检出列表、耗时及批次错误摘要的后端执行报告。

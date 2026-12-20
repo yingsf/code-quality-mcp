@@ -24,14 +24,12 @@ from code_quality_mcp.errors import CodeQualityMcpError, ErrorCode
 
 _DIFF_FILTER_ACMR = "--diff-filter=ACMR"
 
-SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
+ALWAYS_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
     {
         ".git",
         ".hg",
         ".svn",
         ".venv",
-        "venv",
-        "env",
         "__pycache__",
         "node_modules",
         ".mypy_cache",
@@ -39,15 +37,40 @@ SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
         ".ruff_cache",
         ".tox",
         ".nox",
-        "dist",
-        "build",
-        "target",
-        "out",
-        "runtime",
+        ".gradle",
+        ".idea",
         ".staging",
         ".backup",
     }
 )
+
+ROOT_ONLY_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "venv",
+        "env",
+        "dist",
+        "runtime",
+    }
+)
+
+BUILD_OUTPUT_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "target",
+        "build",
+        "out",
+    }
+)
+
+_BUILD_ROOT_MARKERS: tuple[str, ...] = (
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+)
+
+# 保留公开常量名以兼容既有引用方
+SKIPPED_DIR_NAMES: frozenset[str] = ALWAYS_SKIPPED_DIR_NAMES
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,12 +148,43 @@ async def is_git_repository(project_root: Path) -> bool:
     return code == 0 and stdout.strip() == b"true"
 
 
-def _should_descend_dir(name: str) -> bool:
-    return name not in SKIPPED_DIR_NAMES and not name.endswith(".egg-info")
+def _is_build_module_root(parent_dir: Path, resolved_root: Path) -> bool:
+    if parent_dir == resolved_root:
+        return True
+    return any((parent_dir / marker).is_file() for marker in _BUILD_ROOT_MARKERS)
+
+
+def _is_directory_skipped(dir_path: Path, resolved_root: Path) -> bool:
+    """区分必须跳过的缓存/构建输出目录与 src/ 下合法源码包目录"""
+    name = dir_path.name
+    if name in ALWAYS_SKIPPED_DIR_NAMES or name.endswith(".egg-info"):
+        return True
+    parent = dir_path.parent
+    if name in ROOT_ONLY_SKIPPED_DIR_NAMES:
+        return parent == resolved_root
+    if name in BUILD_OUTPUT_DIR_NAMES:
+        try:
+            rel_parent_parts = parent.relative_to(resolved_root).parts
+        except ValueError:
+            rel_parent_parts = ()
+        if "src" in rel_parent_parts:
+            return False
+        return _is_build_module_root(parent, resolved_root)
+    return False
+
+
+def _has_skipped_ancestor(resolved_file: Path, resolved_root: Path) -> bool:
+    cursor = resolved_file.parent
+    while cursor != resolved_root and cursor.parent != cursor:
+        if _is_directory_skipped(cursor, resolved_root):
+            return True
+        cursor = cursor.parent
+    return False
 
 
 def _scan_single_directory(
     current: Path,
+    resolved_root: Path,
     stack: list[Path],
     collected: list[Path],
 ) -> None:
@@ -140,8 +194,9 @@ def _scan_single_directory(
                 if entry.is_symlink():
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    if _should_descend_dir(entry.name):
-                        stack.append(Path(entry.path))
+                    dir_path = Path(entry.path)
+                    if not _is_directory_skipped(dir_path, resolved_root):
+                        stack.append(dir_path)
                 elif entry.is_file(follow_symlinks=False):
                     collected.append(Path(entry.path))
     except OSError:
@@ -149,10 +204,11 @@ def _scan_single_directory(
 
 
 def _walk_non_git_files(project_root: Path) -> list[Path]:
+    resolved_root = resolve_clean_path(project_root)
     collected: list[Path] = []
-    stack: list[Path] = [project_root]
+    stack: list[Path] = [resolved_root]
     while stack:
-        _scan_single_directory(stack.pop(), stack, collected)
+        _scan_single_directory(stack.pop(), resolved_root, stack, collected)
     return collected
 
 
@@ -165,11 +221,28 @@ def _is_within_size_limit(path: Path, max_file_size_bytes: int | None) -> bool:
         return False
 
 
+def is_path_excluded_or_skipped(
+    resolved_file: Path,
+    resolved_root: Path,
+    exclusions: tuple[str, ...] = (),
+) -> bool:
+    """判断已规范化的文件是否位于跳过目录（缓存/构建产物）或命中排除规则"""
+    if _has_skipped_ancestor(resolved_file, resolved_root):
+        return True
+    if not exclusions:
+        return False
+    try:
+        rel_posix = resolved_file.relative_to(resolved_root).as_posix()
+    except ValueError:
+        return False
+    return matches_any_exclusion(rel_posix, exclusions)
+
+
 def _validate_single_candidate(
     path: Path,
     *,
     resolved_root: Path,
-    allowed_extensions: set[str],
+    allowed_extensions: set[str] | None,
     allowed_filenames: set[str] | None,
     exclusions: tuple[str, ...],
     max_file_size_bytes: int | None,
@@ -180,15 +253,13 @@ def _validate_single_candidate(
         resolved = ensure_within_root(path, resolved_root)
     except CodeQualityMcpError:
         return None
-    if not resolved.is_file() or not is_file_supported(
+    if not resolved.is_file():
+        return None
+    if allowed_extensions is not None and not is_file_supported(
         resolved, allowed_extensions, allowed_filenames
     ):
         return None
-
-    rel_posix = resolved.relative_to(resolved_root).as_posix()
-    if any(part in SKIPPED_DIR_NAMES for part in rel_posix.split("/")[:-1]):
-        return None
-    if exclusions and matches_any_exclusion(rel_posix, exclusions):
+    if is_path_excluded_or_skipped(resolved, resolved_root, exclusions):
         return None
     if not _is_within_size_limit(resolved, max_file_size_bytes) or is_binary_file(resolved):
         return None
@@ -199,7 +270,7 @@ def _filter_candidate_files(
     candidates: list[Path],
     *,
     resolved_root: Path,
-    allowed_extensions: set[str],
+    allowed_extensions: set[str] | None,
     allowed_filenames: set[str] | None,
     exclusions: tuple[str, ...],
     max_file_size_bytes: int | None,
@@ -309,26 +380,6 @@ async def _collect_base_diff_rels(resolved_root: Path, base_ref: str | None) -> 
     return _split_nul_paths(base_out)
 
 
-def _resolve_existing_within_root(
-    raw_candidates: list[Path],
-    resolved_root: Path,
-) -> list[Path]:
-    seen: set[Path] = set()
-    valid_paths: list[Path] = []
-    for cand in raw_candidates:
-        if not cand.exists():
-            continue
-        try:
-            resolved = ensure_within_root(cand, resolved_root)
-        except CodeQualityMcpError:
-            continue
-        if resolved.is_file() and resolved not in seen:
-            seen.add(resolved)
-            valid_paths.append(resolved)
-    valid_paths.sort(key=lambda p: p.as_posix())
-    return valid_paths
-
-
 async def collect_git_changes(
     project_root: Path,
     *,
@@ -396,18 +447,15 @@ async def collect_git_changes(
     raw_candidates = [repo_top / rel for rel in (*staged_rels, *unstaged_rels, *base_rels)]
     raw_candidates.extend(resolved_root / rel for rel in untracked_rels)
 
-    if allowed_extensions is None:
-        valid_paths = _resolve_existing_within_root(raw_candidates, resolved_root)
-    else:
-        valid_paths = await asyncio.to_thread(
-            _filter_candidate_files,
-            raw_candidates,
-            resolved_root=resolved_root,
-            allowed_extensions=allowed_extensions,
-            allowed_filenames=allowed_filenames,
-            exclusions=exclusions,
-            max_file_size_bytes=None,
-        )
+    valid_paths = await asyncio.to_thread(
+        _filter_candidate_files,
+        raw_candidates,
+        resolved_root=resolved_root,
+        allowed_extensions=allowed_extensions,
+        allowed_filenames=allowed_filenames,
+        exclusions=exclusions,
+        max_file_size_bytes=None,
+    )
 
     return GitScopeInfo(
         is_git_repo=True,
