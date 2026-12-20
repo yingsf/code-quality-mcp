@@ -6,6 +6,7 @@ Java 信任授权与抑制注释写法混淆检查，并运行真实 SLOOP、Doc
 
 from __future__ import annotations
 
+import os
 import platform
 import re
 import shutil
@@ -28,21 +29,53 @@ from code_quality_mcp.runtime.assets import ResolvedRuntimeAssets, resolve_runti
 from code_quality_mcp.runtime.platform_detect import detect_platform
 
 _CONFUSING_SONAR_NOQA_RE = re.compile(r"#\s*noqa:\s*S\d{4}\b")
+_MAX_NOQA_SCAN_FILES = 300
 _SKIPPED_NOQA_SCAN_DIRS: frozenset[str] = frozenset(
-    {".venv", "venv", "__pycache__", ".git", "node_modules"}
+    {
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".git",
+        "node_modules",
+        "AppData",
+        "Library",
+        "target",
+        "build",
+        "dist",
+    }
 )
+
+
+def _is_broad_non_project_dir(target: Path) -> bool:
+    try:
+        resolved = target.expanduser().resolve()
+    except OSError:
+        return True
+    if resolved.parent == resolved:
+        return True
+    try:
+        home = Path.home().resolve()
+    except OSError:
+        return False
+    return resolved == home
 
 
 def _collect_python_scan_targets(target: Path) -> list[Path]:
     if target.is_file() and target.suffix.lower() == ".py":
         return [target]
-    if not target.is_dir():
+    if not target.is_dir() or _is_broad_non_project_dir(target):
         return []
-    return [
-        py
-        for py in sorted(target.rglob("*.py"))[:300]
-        if not any(part in _SKIPPED_NOQA_SCAN_DIRS for part in py.parts)
-    ]
+    collected: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(target, topdown=True):
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d not in _SKIPPED_NOQA_SCAN_DIRS
+        )
+        for name in sorted(filenames):
+            if name.endswith(".py"):
+                collected.append(Path(dirpath) / name)
+                if len(collected) >= _MAX_NOQA_SCAN_FILES:
+                    return collected
+    return collected
 
 
 def _scan_file_confusing_noqa(py_file: Path) -> list[str]:

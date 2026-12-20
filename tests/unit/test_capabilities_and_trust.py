@@ -730,3 +730,28 @@ def test_trust_remove_note_reflects_active_global_wrapper_and_online_flags(
     assert "allowWrapper=true" in eff["note"]
     assert "allowOnlineClasspathExport=true" in eff["note"]
     assert "不包含 Wrapper/联网权限" not in eff["note"]
+
+
+def test_doctor_noqa_scan_skips_home_dir_and_prunes_excluded_dirs(tmp_path: Path) -> None:
+    from code_quality_mcp.doctor import scan_confusing_sonar_noqa
+
+    fake_home = tmp_path / "fake_home"
+    (fake_home / "sub").mkdir(parents=True)
+    (fake_home / "sub" / "bad.py").write_text("x = 1  # noqa: S1481\n", encoding="utf-8")
+
+    # 在用户家目录下执行 doctor 时必须直接跳过递归扫描，防止全盘遍历卡死
+    with patch("code_quality_mcp.doctor.Path.home", return_value=fake_home):
+        assert scan_confusing_sonar_noqa(fake_home) == []
+
+    # 普通项目目录下按需剪枝隐藏/依赖目录，并准确命中业务源码中的混淆写法
+    proj = tmp_path / "normal_proj"
+    (proj / ".hidden").mkdir(parents=True)
+    (proj / "AppData").mkdir(parents=True)
+    (proj / "src").mkdir(parents=True)
+    (proj / ".hidden" / "skip1.py").write_text("x = 1  # noqa: S1481\n", encoding="utf-8")
+    (proj / "AppData" / "skip2.py").write_text("x = 1  # noqa: S1481\n", encoding="utf-8")
+    hit_file = proj / "src" / "app.py"
+    hit_file.write_text("x = 1  # noqa: S1481\n", encoding="utf-8")
+
+    hits = scan_confusing_sonar_noqa(proj)
+    assert hits == [f"{hit_file}:1"]
